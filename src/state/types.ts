@@ -7,7 +7,7 @@ import type {
   QuizPool,
 } from '../api/types';
 
-export type AppView = 'chart' | 'sentiment' | 'stats';
+export type AppView = 'chart' | 'sentiment' | 'stats' | 'guide';
 export type LayoutMode = '1' | '2' | '4';
 export type RightTab = 'watchlist' | 'info' | 'sentiment' | 'ladder';
 export type BottomTab = 'journal' | 'stats';

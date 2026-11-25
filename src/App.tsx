@@ -24,12 +24,20 @@ import { DrawingToolbar } from './components/DrawingToolbar';
 import { FirstRunWizard } from './components/FirstRunWizard';
 import { IndicatorModal } from './components/IndicatorModal';
 import { JournalDetailModal } from './components/JournalDetailModal';
+import { ManualJournalModal } from './components/ManualJournalModal';
+import {
+  isOnboardingDone,
+  markOnboardingDone,
+  ONBOARDING_STEPS,
+  OnboardingTour,
+} from './components/OnboardingTour';
 import { ReplayBar } from './components/ReplayBar';
 import { RightPanel } from './components/RightPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 import { TooltipHost } from './components/Tooltip';
 import { TopToolbar } from './components/TopToolbar';
+import { GuidePage } from './pages/GuidePage';
 import { SentimentPage } from './pages/SentimentPage';
 import { StatsPage } from './pages/StatsPage';
 import type {
@@ -152,9 +160,15 @@ export default function App() {
   }>({ open: false, initialQuery: '', mode: 'switch' });
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [manualJournalOpen, setManualJournalOpen] = useState(false);
   const [blindLaunchOpen, setBlindLaunchOpen] = useState(false);
   const [blindLaunchLoading, setBlindLaunchLoading] = useState(false);
   const [blindRevealOpen, setBlindRevealOpen] = useState(false);
+
+  // Interactive Onboarding Tour
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
+  const tourAutoCheckedRef = useRef(false);
   const [lastBlindOpts, setLastBlindOpts] = useState<{
     mode: QuizMode;
     pool: QuizPool;
@@ -272,6 +286,52 @@ export default function App() {
       alive = false;
     };
   }, [loadWorkspaceData, pushToast]);
+
+  // Auto-launch interactive onboarding tour on first entry to main workspace (after dataDir setup)
+  useEffect(() => {
+    if (booting || !settings.dataDir || forceWizard) return;
+    if (tourAutoCheckedRef.current) return;
+    if (isOnboardingDone()) {
+      tourAutoCheckedRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (tourAutoCheckedRef.current) return;
+      tourAutoCheckedRef.current = true;
+      setView('chart');
+      setRightOpen(true);
+      setTourStep(0);
+      setTourOpen(true);
+    }, 360);
+    return () => window.clearTimeout(timer);
+  }, [booting, settings.dataDir, forceWizard]);
+
+  const handleStartTour = useCallback(() => {
+    setSettingsModalOpen(false);
+    setSearchModal((s) => ({ ...s, open: false }));
+    setIndicatorModalOpen(false);
+    setBlindLaunchOpen(false);
+    setBlindRevealOpen(false);
+    setManualJournalOpen(false);
+    setSelectedJournalEntry(null);
+    setView('chart');
+    setRightOpen(true);
+    setTourStep(0);
+    setTourOpen(true);
+  }, []);
+
+  const handleChangeTourStep = useCallback((next: number) => {
+    const clamped = Math.max(0, Math.min(ONBOARDING_STEPS.length - 1, next));
+    if (ONBOARDING_STEPS[clamped]?.requiresRightPanel) {
+      setRightOpen(true);
+    }
+    setTourStep(clamped);
+  }, []);
+
+  const handleCompleteTour = useCallback(() => {
+    markOnboardingDone();
+    setTourOpen(false);
+  }, []);
 
   // Register imperative pane handles
   const registerPaneHandle = useCallback((paneId: string, handle: ChartPaneHandle | null) => {
@@ -1160,6 +1220,10 @@ export default function App() {
           setSelectedJournalEntry(null);
           return;
         }
+        if (manualJournalOpen) {
+          setManualJournalOpen(false);
+          return;
+        }
         if (drawingTool !== 'cursor') {
           setDrawingTool('cursor');
           return;
@@ -1173,9 +1237,11 @@ export default function App() {
 
       if (inInput) return;
       const anyModal =
+        tourOpen ||
         searchModal.open ||
         indicatorModalOpen ||
         settingsModalOpen ||
+        manualJournalOpen ||
         blindLaunchOpen ||
         blindRevealOpen ||
         Boolean(selectedJournalEntry);
@@ -1260,9 +1326,11 @@ export default function App() {
   }, [
     view,
     isBlindHidden,
+    tourOpen,
     searchModal.open,
     indicatorModalOpen,
     settingsModalOpen,
+    manualJournalOpen,
     blindLaunchOpen,
     blindRevealOpen,
     selectedJournalEntry,
@@ -1532,6 +1600,8 @@ export default function App() {
                 }}
                 onJumpSymbol={(code, name) => handleSwitchSymbol(code, name)}
                 onStartBlindTest={() => setBlindLaunchOpen(true)}
+                canAddManualJournal={!isBlindHidden && Boolean(activePane.code && cursorDate)}
+                onOpenManualJournal={() => setManualJournalOpen(true)}
                 onCollapse={() => setBottomOpen(false)}
                 onStartResize={handleStartBottomResize}
               />
@@ -1597,6 +1667,14 @@ export default function App() {
         />
       )}
 
+      {/* ========== VIEW 4: IN-APP GUIDE PAGE ========== */}
+      {view === 'guide' && (
+        <GuidePage
+          onReplayTour={handleStartTour}
+          onBackToChart={() => setView('chart')}
+        />
+      )}
+
       {/* ========== MODALS ========== */}
       <SymbolSearchModal
         open={searchModal.open}
@@ -1657,7 +1735,25 @@ export default function App() {
           }
         }}
         onOpenWizard={() => setForceWizard(true)}
+        onReplayTour={handleStartTour}
+        onOpenGuide={() => setView('guide')}
         onClose={() => setSettingsModalOpen(false)}
+      />
+
+      <ManualJournalModal
+        open={manualJournalOpen}
+        code={activePane.code}
+        name={activePane.name}
+        date={cursorDate}
+        stepTime={replay?.phase === 'active' ? replay.cursorTime : undefined}
+        isReplay={replay?.phase === 'active'}
+        onSaved={() => {
+          void refreshJournal();
+          setBottomTab('journal');
+          pushToast('已记录判断并写入日志', 'success');
+        }}
+        onError={(msg) => pushToast(msg, 'error')}
+        onClose={() => setManualJournalOpen(false)}
       />
 
       <JournalDetailModal
@@ -1686,6 +1782,15 @@ export default function App() {
           </div>
         ))}
       </div>
+
+      {/* Interactive Onboarding Spotlight Tour */}
+      <OnboardingTour
+        open={tourOpen}
+        stepIndex={tourStep}
+        onChangeStep={handleChangeTourStep}
+        onFinish={handleCompleteTour}
+        onSkip={handleCompleteTour}
+      />
 
       {/* Global Tooltip Portal */}
       <TooltipHost />

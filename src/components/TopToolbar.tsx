@@ -112,51 +112,63 @@ export function TopToolbar({
         >
           统计
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'guide'}
+          class={`seg-btn ${view === 'guide' ? 'active' : ''}`}
+          data-tour="guide"
+          onClick={() => onChangeView('guide')}
+        >
+          教程
+        </button>
       </div>
 
       {view === 'chart' && (
         <>
           <div class="tb-divider" />
 
-          {/* Raycast-style Symbol Search Trigger */}
-          <button
-            type="button"
-            class="symbol-trigger"
-            disabled={isBlindHidden}
-            onClick={onOpenSearch}
-            {...tip('搜索股票代码或名称', '⌘K')}
-          >
-            <Search size={13} strokeWidth={1.8} class="search-ic" />
-            {isBlindHidden ? (
-              <>
-                <span class="code">******</span>
-                <span class="name">盲测隐藏</span>
-              </>
-            ) : (
-              <>
-                <span class="code">{activePane.code}</span>
-                <span class="name">{activePane.name}</span>
-                <kbd class="kbd trigger-kbd">⌘K</kbd>
-              </>
-            )}
-          </button>
+          <div class="tour-anchor-group" data-tour="search-period">
+            {/* Raycast-style Symbol Search Trigger */}
+            <button
+              type="button"
+              class="symbol-trigger"
+              disabled={isBlindHidden}
+              onClick={onOpenSearch}
+              {...tip('搜索股票代码或名称', '⌘K')}
+            >
+              <Search size={13} strokeWidth={1.8} class="search-ic" />
+              {isBlindHidden ? (
+                <>
+                  <span class="code">******</span>
+                  <span class="name">盲测隐藏</span>
+                </>
+              ) : (
+                <>
+                  <span class="code">{activePane.code}</span>
+                  <span class="name">{activePane.name}</span>
+                  <kbd class="kbd trigger-kbd">⌘K</kbd>
+                </>
+              )}
+            </button>
 
-          <div class="tb-divider" />
+            <div class="tb-divider" />
 
-          {/* Period Selector Strip */}
-          <div class="period-strip" role="group" aria-label="周期切换">
-            {PERIOD_ITEMS.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                class={`period-btn ${activePane.period === item.key ? 'active' : ''}`}
-                disabled={isBlindActive}
-                onClick={() => onChangePeriod(item.key)}
-                {...tip(item.label)}
-              >
-                {item.short}
-              </button>
-            ))}
+            {/* Period Selector Strip */}
+            <div class="period-strip" role="group" aria-label="周期切换">
+              {PERIOD_ITEMS.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  class={`period-btn ${activePane.period === item.key ? 'active' : ''}`}
+                  disabled={isBlindActive}
+                  onClick={() => onChangePeriod(item.key)}
+                  {...tip(item.label)}
+                >
+                  {item.short}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div class="tb-divider" />
@@ -198,6 +210,7 @@ export function TopToolbar({
           <button
             type="button"
             class="tb-btn"
+            data-tour="indicators"
             onClick={onOpenIndicators}
             {...tip('主图与副图技术指标管理')}
           >
@@ -211,6 +224,7 @@ export function TopToolbar({
           <button
             type="button"
             class={`tb-btn ${isReplayActive ? 'active-warn' : ''}`}
+            data-tour="replay"
             disabled={isBlindActive}
             onClick={onToggleReplay}
             {...tip('K 线回放与模拟 T+1 交易', 'Space')}
@@ -227,6 +241,7 @@ export function TopToolbar({
           <button
             type="button"
             class={`tb-btn ${isBlindActive ? 'active-blind' : ''}`}
+            data-tour="blind"
             onClick={onOpenBlindTest}
             {...tip('盲测盘感训练（隐藏代码与日期）')}
           >

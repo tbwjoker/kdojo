@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ClipboardList,
+  PenLine,
   RefreshCw,
   Search,
   Trash2,
@@ -41,6 +42,8 @@ interface BottomPanelProps {
   onDeleteEntry: (id: number) => void;
   onJumpSymbol: (code: string, name?: string) => void;
   onStartBlindTest: () => void;
+  canAddManualJournal: boolean;
+  onOpenManualJournal: () => void;
   onCollapse: () => void;
   onStartResize: (e: MouseEvent) => void;
 }
@@ -100,6 +103,8 @@ export function BottomPanel({
   onDeleteEntry,
   onJumpSymbol,
   onStartBlindTest,
+  canAddManualJournal,
+  onOpenManualJournal,
   onCollapse,
   onStartResize,
 }: BottomPanelProps) {
@@ -202,6 +207,25 @@ export function BottomPanel({
           )}
 
           <div class="tb-spacer" />
+
+          {activeTab === 'journal' && (
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              disabled={!canAddManualJournal}
+              onClick={onOpenManualJournal}
+              {...tip(
+                canAddManualJournal
+                  ? '基于当前主图股票与日期手动记录一笔复盘判断'
+                  : '盲测隐藏标的期间请通过盲测控制条提交判断',
+                undefined,
+                'top'
+              )}
+            >
+              <PenLine size={12} strokeWidth={1.9} />
+              <span>记一笔</span>
+            </button>
+          )}
 
           <button
             type="button"

@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
+  Compass,
   Database,
   FolderOpen,
   Keyboard,
@@ -20,6 +22,8 @@ interface SettingsModalProps {
   meta: MetaInfo | null;
   onUpdateSettings: (next: Settings) => void;
   onOpenWizard: () => void;
+  onReplayTour: () => void;
+  onOpenGuide: () => void;
   onClose: () => void;
 }
 
@@ -41,6 +45,8 @@ export function SettingsModal({
   meta,
   onUpdateSettings,
   onOpenWizard,
+  onReplayTour,
+  onOpenGuide,
   onClose,
 }: SettingsModalProps) {
   const [dirInput, setDirInput] = useState(settings.dataDir ?? '');
@@ -226,6 +232,64 @@ export function SettingsModal({
                 <span class="badge badge-down">绿跌</span>
                 <span class="text-muted" style={{ fontSize: '11.5px' }}>A 股专业标准配色</span>
               </div>
+            </div>
+          </div>
+
+          {/* Onboarding & Guide */}
+          <div
+            class="kv-card"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              padding: '12px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <div>
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  fontSize: '12.5px',
+                  fontWeight: 650,
+                  color: 'var(--text-bright)',
+                }}
+              >
+                <Compass size={14} strokeWidth={1.8} class="text-muted" />
+                新手引导与使用教程
+              </div>
+              <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                随时重播界面高亮导览，或翻看内置图文使用手册
+              </div>
+            </div>
+            <div style={{ display: 'inline-flex', gap: '6px' }}>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid="settings-open-guide"
+                onClick={() => {
+                  onClose();
+                  onOpenGuide();
+                }}
+              >
+                <BookOpen size={12} strokeWidth={1.8} />
+                打开教程
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                data-testid="settings-replay-tour"
+                onClick={() => {
+                  onClose();
+                  onReplayTour();
+                }}
+              >
+                <Compass size={12} strokeWidth={1.8} />
+                重新播放新手引导
+              </button>
             </div>
           </div>
 

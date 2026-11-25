@@ -70,7 +70,7 @@ export function DrawingToolbar({
   onClearAll,
 }: DrawingToolbarProps) {
   return (
-    <aside class="drawing-rail" aria-label="画线工具栏">
+    <aside class="drawing-rail" aria-label="画线工具栏" data-tour="drawing-rail">
       {/* Crosshair / Select Pointer */}
       <button
         type="button"

@@ -171,7 +171,7 @@ export function RightPanel({
     (activeTab === 'ladder' && ladderLoading);
 
   return (
-    <aside class="right-panel" aria-label="右侧信息面板">
+    <aside class="right-panel" aria-label="右侧信息面板" data-tour="right-panel">
       <div class="panel-tabs" role="tablist">
         {(
           [
