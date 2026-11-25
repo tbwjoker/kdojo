@@ -9,6 +9,7 @@ import {
   type Overlay,
   type Period,
 } from 'klinecharts';
+import { AlertCircle, Scissors, Type } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type {
   Bar,
@@ -25,6 +26,7 @@ import {
   ensureChartExtensionsRegistered,
   type TimeSharingExtendData,
 } from '../utils/chartSetup';
+import { getChartPalette } from '../utils/chartTokens';
 import {
   ADJUST_LABELS,
   chartPeriodToBackend,
@@ -40,6 +42,7 @@ import {
   parseEndParamToMs,
   pctColorClass,
 } from '../utils/format';
+import { TopProgressBar } from './UiPrimitives';
 
 export interface ChartPaneHandle {
   getScreenshotUrl: () => string | null;
@@ -621,7 +624,7 @@ export function ChartPane({
       getScreenshotUrl: () => {
         const chart = chartRef.current;
         if (!chart) return null;
-        const bg = theme === 'dark' ? '#131722' : '#ffffff';
+        const bg = getChartPalette(theme, upColor).canvasBg;
         return chart.getConvertPictureUrl(true, 'png', bg);
       },
       clearDrawings: () => {
@@ -956,10 +959,22 @@ export function ChartPane({
       }`}
       onClick={handlePaneClick}
     >
-      {/* Floating TradingView-style OHLCV HUD */}
+      <TopProgressBar active={loading} />
+
+      {/* Clean TradingView-style OHLCV Info Bar */}
       <div class="chart-hud">
-        <span class="hud-symbol">
-          {isBlindHidden ? '盲测标的 · ******' : `${resolvedName} ${config.code}`}
+        <span class="hud-identity">
+          {isBlindHidden ? (
+            <>
+              <span class="hud-name">盲测标的</span>
+              <span class="hud-code">******</span>
+            </>
+          ) : (
+            <>
+              <span class="hud-name">{resolvedName}</span>
+              <span class="hud-code">{config.code}</span>
+            </>
+          )}
           <span class="hud-pill">{periodLabel}</span>
           <span class="hud-pill">{ADJUST_LABELS[config.adjust]}</span>
           {hudBar?.isLimitUp && (
@@ -970,56 +985,59 @@ export function ChartPane({
         </span>
 
         {hudBar && (
-          <span class="hud-ohlc">
-            {!isBlindHidden && (
-              <span>
-                {isIntradayPeriod(config.period)
-                  ? msToShanghaiDateTime(hudBar.t)
-                  : msToShanghaiDate(hudBar.t)}
+          <>
+            <span class="hud-sep" />
+            <span class="hud-ohlc">
+              {!isBlindHidden && (
+                <span class="hud-time">
+                  {isIntradayPeriod(config.period)
+                    ? msToShanghaiDateTime(hudBar.t)
+                    : msToShanghaiDate(hudBar.t)}
+                </span>
+              )}
+              <span class="hud-kv">
+                开<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.open)}</b>
               </span>
-            )}
-            <span>
-              开<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.open)}</b>
-            </span>
-            <span>
-              高<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.high)}</b>
-            </span>
-            <span>
-              低<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.low)}</b>
-            </span>
-            <span>
-              收<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.close)}</b>
-            </span>
-            <span class={pctColorClass(hudPct)}>
-              <b>{formatPct(hudPct)}</b>
-            </span>
-            <span>
-              量<b>{formatVolumeShares(hudBar.volume)}</b>
-            </span>
-            <span>
-              额<b>{formatAmount(hudBar.amount)}</b>
-            </span>
-            {hudBar.turnover !== undefined && (
-              <span>
-                换<b>{hudBar.turnover.toFixed(2)}%</b>
+              <span class="hud-kv">
+                高<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.high)}</b>
               </span>
-            )}
-          </span>
+              <span class="hud-kv">
+                低<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.low)}</b>
+              </span>
+              <span class="hud-kv">
+                收<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.close)}</b>
+              </span>
+              <span class={`hud-kv ${pctColorClass(hudPct)}`}>
+                <b class={pctColorClass(hudPct)}>{formatPct(hudPct)}</b>
+              </span>
+              <span class="hud-kv">
+                量<b>{formatVolumeShares(hudBar.volume)}</b>
+              </span>
+              <span class="hud-kv">
+                额<b>{formatAmount(hudBar.amount)}</b>
+              </span>
+              {hudBar.turnover !== undefined && (
+                <span class="hud-kv">
+                  换<b>{hudBar.turnover.toFixed(2)}%</b>
+                </span>
+              )}
+            </span>
+          </>
         )}
       </div>
 
       {/* Text Annotation Quick Input */}
       {textDraftOpen && (
         <div
-          class="pane-picking-banner"
-          style={{ background: 'var(--bg-panel)', color: 'var(--text-bright)', border: '1px solid var(--accent)' }}
+          class="pane-float-banner accent"
           onClick={(e) => e.stopPropagation()}
         >
-          <span>文字标注：</span>
+          <Type size={14} strokeWidth={1.8} class="text-accent" />
+          <span>文字标注</span>
           <input
             type="text"
             class="input input-sm"
-            style={{ width: '160px' }}
+            style={{ width: '164px' }}
             placeholder="输入标注文字..."
             value={textDraftValue}
             autoFocus
@@ -1033,7 +1051,7 @@ export function ChartPane({
             }}
           />
           <button type="button" class="btn btn-sm btn-primary" onClick={placeTextAnnotation}>
-            在图上放置
+            放置
           </button>
           <button
             type="button"
@@ -1050,13 +1068,13 @@ export function ChartPane({
 
       {/* Replay Start Point Picking Banner */}
       {pickingReplayStart && (
-        <div class="pane-picking-banner" onClick={(e) => e.stopPropagation()}>
-          <span>✂ 点击图表任意 K 线作为回放起点（或在下方控制条直接输入日期）</span>
+        <div class="pane-float-banner warn" onClick={(e) => e.stopPropagation()}>
+          <Scissors size={14} strokeWidth={1.8} class="text-warn" />
+          <span>点击图表任意 K 线作为回放起点，或在下方控制条指定日期</span>
           {onCancelPicking && (
             <button
               type="button"
               class="btn btn-sm"
-              style={{ background: '#111827', color: '#fff', borderColor: '#111827' }}
               onClick={onCancelPicking}
             >
               取消
@@ -1065,8 +1083,12 @@ export function ChartPane({
         </div>
       )}
 
-      {loading && <div class="pane-loading-badge">加载行情数据...</div>}
-      {error && <div class="pane-error-badge">{error}</div>}
+      {error && (
+        <div class="pane-error-badge">
+          <AlertCircle size={14} strokeWidth={1.8} />
+          <span>{error}</span>
+        </div>
+      )}
 
       <div ref={containerRef} class="chart-canvas-host" />
     </div>

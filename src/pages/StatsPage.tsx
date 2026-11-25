@@ -1,4 +1,16 @@
 import { useState } from 'preact/hooks';
+import {
+  Activity,
+  BarChart3,
+  CandlestickChart,
+  Check,
+  ClipboardList,
+  RefreshCw,
+  Search,
+  Target,
+  Trash2,
+  X,
+} from 'lucide-preact';
 import type {
   JournalAction,
   JournalEntry,
@@ -6,6 +18,8 @@ import type {
   JournalStats,
   StatBucket,
 } from '../api/types';
+import { EmptyState, SkeletonRows, TopProgressBar } from '../components/UiPrimitives';
+import { tip } from '../components/Tooltip';
 import {
   ACTION_LABELS,
   MODE_LABELS,
@@ -24,6 +38,7 @@ interface StatsPageProps {
   onSelectEntry: (e: JournalEntry) => void;
   onDeleteEntry: (id: number) => void;
   onOpenStockChart: (code: string, name?: string) => void;
+  onStartBlindTest: () => void;
 }
 
 function BreakdownCard({
@@ -40,7 +55,9 @@ function BreakdownCard({
     <div class="stat-card">
       <h4>{title}</h4>
       {items.length === 0 ? (
-        <div class="empty-state" style={{ padding: '14px 0' }}>暂无统计数据</div>
+        <div class="text-muted" style={{ padding: '12px 0', fontSize: '11.5px' }}>
+          暂无统计样本
+        </div>
       ) : (
         items.map(([k, b]) => {
           const pct = b.accuracy * 100;
@@ -48,7 +65,7 @@ function BreakdownCard({
           return (
             <div key={k} class="bar-row">
               <div class="bar-head">
-                <span>{labelFn(k)}</span>
+                <span class="text-secondary">{labelFn(k)}</span>
                 <span class="num">
                   <b class={pct >= 50 ? 'text-up' : 'text-down'}>{pct.toFixed(1)}%</b>{' '}
                   <span class="text-muted">
@@ -75,10 +92,13 @@ export function StatsPage({
   onSelectEntry,
   onDeleteEntry,
   onOpenStockChart,
+  onStartBlindTest,
 }: StatsPageProps) {
   const [modeFilter, setModeFilter] = useState<'all' | JournalMode>('all');
   const [actionFilter, setActionFilter] = useState<'all' | JournalAction>('all');
   const [keyword, setKeyword] = useState('');
+
+  const hasFilter = modeFilter !== 'all' || actionFilter !== 'all' || keyword.trim().length > 0;
 
   const filtered = entries.filter((e) => {
     if (modeFilter !== 'all' && e.mode !== modeFilter) return false;
@@ -98,13 +118,17 @@ export function StatsPage({
 
   return (
     <div class="full-page">
+      <TopProgressBar active={loading} />
+
       <div class="page-toolbar">
-        <strong style={{ color: 'var(--text-bright)', fontSize: '13px' }}>
-          判断日志与胜率复盘统计
-        </strong>
-        <div style={{ marginLeft: 'auto' }}>
-          <button type="button" class="btn btn-sm btn-primary" disabled={loading} onClick={onRefresh}>
-            {loading ? '刷新中...' : '刷新统计'}
+        <span class="page-title">
+          <BarChart3 size={15} strokeWidth={1.8} class="text-accent" />
+          判断日志与胜率统计
+        </span>
+        <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: '8px' }}>
+          <button type="button" class="btn btn-sm" disabled={loading} onClick={onRefresh}>
+            <RefreshCw size={12} strokeWidth={1.8} class={loading ? 'kd-spin' : ''} />
+            <span>刷新</span>
           </button>
         </div>
       </div>
@@ -113,15 +137,21 @@ export function StatsPage({
         {/* Top KPI cards */}
         <div class="kpi-row">
           <div class="kpi-box">
-            <div class="lbl">总判断 / 买卖记录</div>
+            <div class="lbl">
+              <span>总判断 / 买卖记录</span>
+              <ClipboardList size={14} strokeWidth={1.7} />
+            </div>
             <div class="val">{stats?.total.count ?? 0}</div>
-            <div class="sub">
+            <div class="sub num">
               已评估 {stats?.total.evaluated ?? 0} 笔 · 正确 {stats?.total.correct ?? 0} 笔
             </div>
           </div>
 
           <div class="kpi-box">
-            <div class="lbl">全模式综合胜率</div>
+            <div class="lbl">
+              <span>全模式综合胜率</span>
+              <Target size={14} strokeWidth={1.7} />
+            </div>
             <div class={`val ${totalAcc >= 50 ? 'text-up' : 'text-down'}`}>
               {stats && stats.total.evaluated > 0 ? `${totalAcc.toFixed(1)}%` : '--'}
             </div>
@@ -129,18 +159,24 @@ export function StatsPage({
           </div>
 
           <div class="kpi-box">
-            <div class="lbl">日线盲测胜率</div>
+            <div class="lbl">
+              <span>日线盲测胜率</span>
+              <CandlestickChart size={14} strokeWidth={1.7} />
+            </div>
             <div class={`val ${(dailyB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}`}>
               {dailyB && dailyB.evaluated > 0 ? `${(dailyB.accuracy * 100).toFixed(1)}%` : '--'}
             </div>
-            <div class="sub">
-              {dailyB ? `${dailyB.correct} / ${dailyB.evaluated} (共 ${dailyB.count})` : '暂无记录'}
+            <div class="sub num">
+              {dailyB ? `${dailyB.correct} / ${dailyB.evaluated}（共 ${dailyB.count} 笔）` : '暂无记录'}
             </div>
           </div>
 
           <div class="kpi-box">
-            <div class="lbl">分时盲测 / 自由回放</div>
-            <div class="val" style={{ fontSize: '17px' }}>
+            <div class="lbl">
+              <span>分时盲测 / 自由回放</span>
+              <Activity size={14} strokeWidth={1.7} />
+            </div>
+            <div class="val" style={{ fontSize: '19px' }}>
               <span class={(minuteB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}>
                 {minuteB && minuteB.evaluated > 0 ? `${(minuteB.accuracy * 100).toFixed(1)}%` : '--'}
               </span>
@@ -149,7 +185,7 @@ export function StatsPage({
                 {freeB && freeB.evaluated > 0 ? `${(freeB.accuracy * 100).toFixed(1)}%` : '--'}
               </span>
             </div>
-            <div class="sub">
+            <div class="sub num">
               分时 {minuteB?.count ?? 0} 笔 · 自由回放 {freeB?.count ?? 0} 笔
             </div>
           </div>
@@ -175,16 +211,18 @@ export function StatsPage({
         </div>
 
         {/* Full Journal Table */}
-        <div class="stat-card" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <div class="stat-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
             <div>
-              <h4 style={{ margin: 0 }}>历史判断日志（{filtered.length} 条）</h4>
-              <div class="text-muted" style={{ fontSize: '11px' }}>
+              <h4 style={{ margin: 0 }}>
+                历史判断日志 <span class="text-muted num" style={{ fontWeight: 500 }}>({filtered.length})</span>
+              </h4>
+              <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
                 点击任意记录查看次日开/收执行结果与情绪快照
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
               <select
                 class="tb-select"
                 value={modeFilter}
@@ -213,19 +251,43 @@ export function StatsPage({
                 ))}
               </select>
 
-              <input
-                type="text"
-                class="input"
-                placeholder="搜索代码 / 名称 / 备注..."
-                value={keyword}
-                onInput={(e) => setKeyword((e.target as HTMLInputElement).value)}
-              />
+              <div class="input-icon-wrap">
+                <Search size={13} strokeWidth={1.8} class="input-ic" />
+                <input
+                  type="text"
+                  class="input"
+                  style={{ width: '190px' }}
+                  placeholder="搜索代码 / 名称 / 备注..."
+                  value={keyword}
+                  onInput={(e) => setKeyword((e.target as HTMLInputElement).value)}
+                />
+              </div>
             </div>
           </div>
 
           <div style={{ overflowX: 'auto' }}>
-            {filtered.length === 0 ? (
-              <div class="empty-state">暂无符合筛选条件的记录</div>
+            {loading && entries.length === 0 ? (
+              <SkeletonRows rows={6} />
+            ) : filtered.length === 0 ? (
+              <EmptyState
+                icon={<ClipboardList size={20} strokeWidth={1.6} />}
+                title={hasFilter ? '没有匹配的日志记录' : '尚未积累判断日志'}
+                description={
+                  hasFilter
+                    ? '当前筛选条件未命中记录，可重置筛选查看全部日志'
+                    : '通过盲测训练或回放模拟下单，系统会自动沉淀每一笔判断并追踪胜率'
+                }
+                actionLabel={hasFilter ? '清空筛选' : '开启盲测训练'}
+                onAction={
+                  hasFilter
+                    ? () => {
+                        setModeFilter('all');
+                        setActionFilter('all');
+                        setKeyword('');
+                      }
+                    : onStartBlindTest
+                }
+              />
             ) : (
               <table class="data-table">
                 <thead>
@@ -233,15 +295,15 @@ export function StatsPage({
                     <th>#</th>
                     <th>模式</th>
                     <th>股票</th>
-                    <th>日期/时刻</th>
+                    <th>日期 / 时刻</th>
                     <th>操作</th>
                     <th>信心</th>
                     <th>情绪快照</th>
-                    <th>次日开盘</th>
-                    <th>次日收盘</th>
+                    <th class="td-right">次日开盘</th>
+                    <th class="td-right">次日收盘</th>
                     <th>结果</th>
                     <th>备注</th>
-                    <th></th>
+                    <th class="td-right" />
                   </tr>
                 </thead>
                 <tbody>
@@ -252,7 +314,7 @@ export function StatsPage({
                         <span
                           class={`badge ${
                             e.mode === 'daily'
-                              ? 'badge-purple'
+                              ? 'badge-board'
                               : e.mode === 'minute'
                               ? 'badge-warn'
                               : 'badge-accent'
@@ -277,7 +339,7 @@ export function StatsPage({
                           {e.code}
                         </span>
                       </td>
-                      <td>
+                      <td class="mono" style={{ fontSize: '11px' }}>
                         {e.stepDate} {e.stepTime ?? ''}
                       </td>
                       <td>
@@ -285,11 +347,11 @@ export function StatsPage({
                           {ACTION_LABELS[e.action]}
                         </span>
                       </td>
-                      <td>{e.confidence}/5</td>
+                      <td class="num">{e.confidence}/5</td>
                       <td class="text-muted" style={{ fontSize: '11px' }}>
                         {e.sentimentSnapshot ? (
                           <>
-                            涨停<b class="text-up">{e.sentimentSnapshot.nLimitUp}</b> · 炸板
+                            涨停 <b class="text-up">{e.sentimentSnapshot.nLimitUp}</b> · 炸板{' '}
                             {formatRatePct(e.sentimentSnapshot.brokenRate)} ·{' '}
                             {e.sentimentSnapshot.maxBoard}板
                           </>
@@ -297,32 +359,39 @@ export function StatsPage({
                           '--'
                         )}
                       </td>
-                      <td class={pctColorClass(e.outcome?.nextOpenRet)}>
+                      <td class={`td-right ${pctColorClass(e.outcome?.nextOpenRet)}`}>
                         {formatPct(e.outcome?.nextOpenRet)}
                       </td>
-                      <td class={pctColorClass(e.outcome?.nextCloseRet)}>
+                      <td class={`td-right ${pctColorClass(e.outcome?.nextCloseRet)}`}>
                         {formatPct(e.outcome?.nextCloseRet)}
                       </td>
                       <td>
                         {e.outcome?.correct === true ? (
-                          <span class="badge badge-up">✓ 正确</span>
+                          <span class="badge badge-up">
+                            <Check size={10} strokeWidth={2.4} />
+                            正确
+                          </span>
                         ) : e.outcome?.correct === false ? (
-                          <span class="badge badge-down">✗ 错误</span>
+                          <span class="badge badge-down">
+                            <X size={10} strokeWidth={2.4} />
+                            错误
+                          </span>
                         ) : (
                           <span class="text-muted">--</span>
                         )}
                       </td>
                       <td class="td-note text-muted">{e.note || '--'}</td>
-                      <td>
+                      <td class="td-right">
                         <button
                           type="button"
-                          class="text-muted"
+                          class="btn btn-sm btn-ghost btn-icon-sm"
                           onClick={(ev) => {
                             ev.stopPropagation();
                             onDeleteEntry(e.id);
                           }}
+                          {...tip('删除该条记录')}
                         >
-                          删除
+                          <Trash2 size={12} strokeWidth={1.7} />
                         </button>
                       </td>
                     </tr>

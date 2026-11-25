@@ -1,4 +1,16 @@
 import { useEffect, useState } from 'preact/hooks';
+import {
+  Activity,
+  Bookmark,
+  EyeOff,
+  FileBarChart2,
+  Flame,
+  Lock,
+  Play,
+  Plus,
+  Star,
+  X,
+} from 'lucide-preact';
 import { backend } from '../api/backend';
 import type {
   DayInfo,
@@ -20,6 +32,14 @@ import {
   shiftCalendarDays,
 } from '../utils/format';
 import { Sparkline } from './Sparkline';
+import { tip } from './Tooltip';
+import {
+  EmptyState,
+  SkeletonCardGrid,
+  SkeletonRows,
+  SkeletonSparkCards,
+  TopProgressBar,
+} from './UiPrimitives';
 
 interface RightPanelProps {
   activeTab: RightTab;
@@ -70,7 +90,6 @@ export function RightPanel({
 
   const inWatchlist = watchlist.some((w) => w.code === activeCode);
 
-  // Load Day Info for cursorDate
   useEffect(() => {
     if (!activeCode || !cursorDate) return;
     let alive = true;
@@ -91,7 +110,6 @@ export function RightPanel({
     };
   }, [activeCode, cursorDate]);
 
-  // Load Sentiment strictly <= sentimentDate (20 trading days ~= 45 calendar days)
   useEffect(() => {
     if (!sentimentDate) return;
     let alive = true;
@@ -113,7 +131,6 @@ export function RightPanel({
     };
   }, [sentimentDate]);
 
-  // Load Ladder strictly for cursorDate (blocked during hidden blind test so date/stock isn't leaked)
   useEffect(() => {
     if (!cursorDate || isBlindHidden) {
       setLadder([]);
@@ -148,6 +165,11 @@ export function RightPanel({
     return true;
   });
 
+  const isTabBusy =
+    (activeTab === 'info' && infoLoading) ||
+    (activeTab === 'sentiment' && sentLoading) ||
+    (activeTab === 'ladder' && ladderLoading);
+
   return (
     <aside class="right-panel" aria-label="右侧信息面板">
       <div class="panel-tabs" role="tablist">
@@ -162,6 +184,8 @@ export function RightPanel({
           <button
             key={k}
             type="button"
+            role="tab"
+            aria-selected={activeTab === k}
             class={`panel-tab ${activeTab === k ? 'active' : ''}`}
             onClick={() => onChangeTab(k)}
           >
@@ -171,12 +195,14 @@ export function RightPanel({
       </div>
 
       <div class="right-panel-body">
+        <TopProgressBar active={isTabBusy} />
+
         {/* ========== TAB 1: WATCHLIST ========== */}
         {activeTab === 'watchlist' && (
           <>
-            <div class="wl-toolbar">
-              <span class="text-muted" style={{ fontSize: '11px' }}>
-                自选股 ({watchlist.length})
+            <div class="panel-section-head">
+              <span class="panel-section-title">
+                自选列表 <span class="text-muted num">({watchlist.length})</span>
               </span>
               <div style={{ display: 'flex', gap: '4px' }}>
                 {!isBlindHidden && (
@@ -184,9 +210,14 @@ export function RightPanel({
                     type="button"
                     class={`btn btn-sm ${inWatchlist ? 'btn-active' : ''}`}
                     onClick={onToggleCurrentWatchlist}
-                    title={inWatchlist ? '从自选移除当前标的' : '将当前标的加入自选'}
+                    {...tip(inWatchlist ? '从自选移出当前标的' : '将当前标的加入自选')}
                   >
-                    {inWatchlist ? '★ 已自选' : '☆ 加自选'}
+                    <Star
+                      size={12}
+                      strokeWidth={1.8}
+                      fill={inWatchlist ? 'currentColor' : 'none'}
+                    />
+                    <span>{inWatchlist ? '已自选' : '加自选'}</span>
                   </button>
                 )}
                 <button
@@ -195,55 +226,71 @@ export function RightPanel({
                   onClick={onAddWatchlist}
                   disabled={isBlindHidden}
                 >
-                  + 添加
+                  <Plus size={12} strokeWidth={2} />
+                  <span>添加</span>
                 </button>
               </div>
             </div>
 
             {isBlindHidden && (
-              <div class="badge badge-purple" style={{ padding: '6px 8px', whiteSpace: 'normal' }}>
-                盲测进行中，切换自选股已锁定
+              <div class="info-callout">
+                <Lock size={13} strokeWidth={1.8} />
+                <span>盲测进行中，自选股切换已锁定</span>
               </div>
             )}
 
             {watchlist.length === 0 ? (
-              <div class="empty-state">暂无自选股，点击右上角「+ 添加」加入标的</div>
+              <EmptyState
+                icon={<Bookmark size={18} strokeWidth={1.6} />}
+                title="暂无自选标的"
+                description="添加常关注的个股，随时一键切换主图复盘"
+                actionLabel="添加自选股"
+                onAction={onAddWatchlist}
+              />
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                {watchlist.map((w) => (
-                  <div
-                    key={w.code}
-                    class={`wl-row ${w.code === activeCode && !isBlindHidden ? 'active' : ''}`}
-                    onClick={() => {
-                      if (!isBlindHidden) onSelectSymbol(w.code, w.name);
-                    }}
-                  >
-                    <div>
-                      <div class="wl-name">{w.name}</div>
-                      <div class="wl-code mono">{w.code}</div>
-                    </div>
-                    <div class="num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                      {formatPrice(w.lastClose)}
-                    </div>
+              <div>
+                <div class="wl-col-head">
+                  <span>股票</span>
+                  <span class="td-right">最新价</span>
+                  <span class="td-right">涨跌幅</span>
+                  <span />
+                </div>
+                <div class="wl-list">
+                  {watchlist.map((w) => (
                     <div
-                      class={`num ${pctColorClass(w.pctChg)}`}
-                      style={{ textAlign: 'right', fontWeight: 600, minWidth: '54px' }}
-                    >
-                      {formatPct(w.pctChg)}
-                    </div>
-                    <button
-                      type="button"
-                      class="wl-del"
-                      title="移出自选"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRemoveWatchlist(w.code);
+                      key={w.code}
+                      class={`wl-row ${w.code === activeCode && !isBlindHidden ? 'active' : ''}`}
+                      onClick={() => {
+                        if (!isBlindHidden) onSelectSymbol(w.code, w.name);
                       }}
                     >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                      <div style={{ minWidth: 0 }}>
+                        <div class="wl-name">{w.name}</div>
+                        <div class="wl-code mono">{w.code}</div>
+                      </div>
+                      <div class="num td-right" style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
+                        {formatPrice(w.lastClose)}
+                      </div>
+                      <div
+                        class={`num td-right ${pctColorClass(w.pctChg)}`}
+                        style={{ fontWeight: 600 }}
+                      >
+                        {formatPct(w.pctChg)}
+                      </div>
+                      <button
+                        type="button"
+                        class="wl-del"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveWatchlist(w.code);
+                        }}
+                        {...tip('移出自选')}
+                      >
+                        <X size={13} strokeWidth={1.8} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </>
@@ -252,13 +299,14 @@ export function RightPanel({
         {/* ========== TAB 2: DAY INFO ========== */}
         {activeTab === 'info' && (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div class="panel-section-head">
               <div>
-                <div style={{ fontWeight: 700, color: 'var(--text-bright)', fontSize: '13px' }}>
-                  {isBlindHidden ? '盲测标的 ******' : `${activeName} ${activeCode}`}
+                <div class="panel-section-title">
+                  {isBlindHidden ? '盲测标的 ******' : activeName}{' '}
+                  {!isBlindHidden && <span class="text-muted mono" style={{ fontSize: '11px', fontWeight: 500 }}>{activeCode}</span>}
                 </div>
-                <div class="text-muted" style={{ fontSize: '11px' }}>
-                  {isBlindHidden ? '光标日详情（日期隐藏）' : `光标日 ${cursorDate || '--'}`}
+                <div class="panel-section-sub num">
+                  {isBlindHidden ? '光标日详情（日期已隐藏）' : `光标日 ${cursorDate || '--'}`}
                 </div>
               </div>
               {dayInfo && (
@@ -275,9 +323,13 @@ export function RightPanel({
             </div>
 
             {infoLoading && !dayInfo ? (
-              <div class="empty-state">加载个股详情...</div>
+              <SkeletonCardGrid count={10} />
             ) : !dayInfo ? (
-              <div class="empty-state">暂无当日详情数据</div>
+              <EmptyState
+                icon={<FileBarChart2 size={18} strokeWidth={1.6} />}
+                title="暂无当日详情"
+                description="所选光标日未查询到该标的的日频指标数据"
+              />
             ) : (
               <div class="kv-grid">
                 <div class="kv-card">
@@ -299,8 +351,8 @@ export function RightPanel({
                   <div class="kv-value text-down">{formatPrice(dayInfo.limitDown)}</div>
                 </div>
                 <div class="kv-card">
-                  <div class="kv-label">换手率 / 自由换手</div>
-                  <div class="kv-value" style={{ fontSize: '12.5px' }}>
+                  <div class="kv-label">换手 / 自由换手</div>
+                  <div class="kv-value" style={{ fontSize: '12px' }}>
                     {dayInfo.turnover.toFixed(2)}% / {dayInfo.turnoverFree.toFixed(2)}%
                   </div>
                 </div>
@@ -310,13 +362,13 @@ export function RightPanel({
                 </div>
                 <div class="kv-card">
                   <div class="kv-label">连板高度</div>
-                  <div class="kv-value text-purple">
+                  <div class="kv-value text-board">
                     {dayInfo.board > 0 ? `${dayInfo.board} 板` : '0'}
                   </div>
                 </div>
                 <div class="kv-card">
-                  <div class="kv-label">触及涨停 / 炸板</div>
-                  <div class="kv-value" style={{ fontSize: '12.5px' }}>
+                  <div class="kv-label">触板 / 炸板</div>
+                  <div class="kv-value" style={{ fontSize: '12px' }}>
                     {dayInfo.touchedUp ? '是' : '否'} / {dayInfo.broken ? '炸板' : '否'}
                   </div>
                 </div>
@@ -330,7 +382,7 @@ export function RightPanel({
                 </div>
                 <div class="kv-card">
                   <div class="kv-label">PE / PE-TTM</div>
-                  <div class="kv-value" style={{ fontSize: '12.5px' }}>
+                  <div class="kv-value" style={{ fontSize: '12px' }}>
                     {dayInfo.pe !== null ? dayInfo.pe.toFixed(1) : '--'} /{' '}
                     {dayInfo.peTtm !== null ? dayInfo.peTtm.toFixed(1) : '--'}
                   </div>
@@ -349,29 +401,32 @@ export function RightPanel({
         {/* ========== TAB 3: SENTIMENT ========== */}
         {activeTab === 'sentiment' && (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div class="panel-section-head">
               <div>
-                <div style={{ fontWeight: 700, color: 'var(--text-bright)' }}>
-                  {isIntradaySentimentPrev ? '昨日市场情绪（盘前已知）' : '光标日市场情绪'}
+                <div class="panel-section-title">
+                  {isIntradaySentimentPrev ? '昨日市场情绪' : '光标日市场情绪'}
                 </div>
-                <div class="text-muted" style={{ fontSize: '11px' }}>
+                <div class="panel-section-sub num">
                   {isBlindHidden
                     ? '日期已隐藏 · 近 20 日趋势'
                     : `${sentimentDate || '--'} · 近 20 日趋势`}
                 </div>
               </div>
-              {isIntradaySentimentPrev && <span class="badge badge-warn">仅昨日</span>}
+              {isIntradaySentimentPrev && <span class="badge badge-warn">盘前仅昨日</span>}
             </div>
 
             {sentLoading && !curSent ? (
-              <div class="empty-state">加载市场情绪...</div>
+              <SkeletonSparkCards count={6} />
             ) : !curSent ? (
-              <div class="empty-state">暂无情绪数据</div>
+              <EmptyState
+                icon={<Activity size={18} strokeWidth={1.6} />}
+                title="暂无情绪数据"
+                description="所选日期区间未找到全市场情绪统计"
+              />
             ) : (
               <>
-                {/* Breadth bar */}
                 <div class="breadth-box">
-                  <div class="breadth-labels">
+                  <div class="breadth-labels num">
                     <span class="text-up">涨 {curSent.nUp}</span>
                     <span class="text-muted">两市 {formatMarketAmountYi(curSent.totalAmount)}</span>
                     <span class="text-down">跌 {curSent.nDown}</span>
@@ -398,7 +453,6 @@ export function RightPanel({
                   </div>
                 </div>
 
-                {/* Metric sparkline cards */}
                 <div class="sent-card">
                   <div>
                     <div class="sent-card-label">涨停家数</div>
@@ -416,7 +470,7 @@ export function RightPanel({
                       )}
                     </div>
                   </div>
-                  <Sparkline values={recent20.map((d) => d.nLimitUp)} color="#ef5350" />
+                  <Sparkline values={recent20.map((d) => d.nLimitUp)} color="var(--up)" />
                 </div>
 
                 <div class="sent-card">
@@ -436,7 +490,7 @@ export function RightPanel({
                       )}
                     </div>
                   </div>
-                  <Sparkline values={recent20.map((d) => d.nLimitDown)} color="#26a69a" />
+                  <Sparkline values={recent20.map((d) => d.nLimitDown)} color="var(--down)" />
                 </div>
 
                 <div class="sent-card">
@@ -452,16 +506,16 @@ export function RightPanel({
                   </div>
                   <Sparkline
                     values={recent20.map((d) => normalizeRateRatio(d.brokenRate) * 100)}
-                    color="#f59e0b"
+                    color="var(--warn)"
                   />
                 </div>
 
                 <div class="sent-card">
                   <div>
                     <div class="sent-card-label">最高连板高度</div>
-                    <div class="sent-card-val text-purple">{curSent.maxBoard} 板</div>
+                    <div class="sent-card-val text-board">{curSent.maxBoard} 板</div>
                   </div>
-                  <Sparkline values={recent20.map((d) => d.maxBoard)} color="#a855f7" />
+                  <Sparkline values={recent20.map((d) => d.maxBoard)} color="var(--series-board)" />
                 </div>
 
                 <div class="sent-card">
@@ -473,7 +527,7 @@ export function RightPanel({
                   </div>
                   <Sparkline
                     values={recent20.map((d) => d.ydayLimitupRet)}
-                    color={curSent.ydayLimitupRet >= 0 ? '#ef5350' : '#26a69a'}
+                    color={curSent.ydayLimitupRet >= 0 ? 'var(--up)' : 'var(--down)'}
                     zeroLine
                   />
                 </div>
@@ -487,7 +541,7 @@ export function RightPanel({
                   </div>
                   <Sparkline
                     values={recent20.map((d) => d.ydayBoardRet)}
-                    color={curSent.ydayBoardRet >= 0 ? '#fb7185' : '#2dd4bf'}
+                    color={curSent.ydayBoardRet >= 0 ? 'var(--up-text)' : 'var(--down-text)'}
                     zeroLine
                   />
                 </div>
@@ -497,7 +551,7 @@ export function RightPanel({
                     <div class="kv-label" style={{ marginBottom: '6px' }}>
                       连板梯队分布
                     </div>
-                    <div class="chips-wrap">
+                    <div class="chips-wrap num">
                       {boardChips.map(([b, cnt]) => (
                         <span key={b} class={`ladder-chip ${b >= 3 ? 'hot' : ''}`}>
                           {b === 1 ? '首板' : `${b}板`} <b>{cnt}</b>
@@ -514,23 +568,25 @@ export function RightPanel({
         {/* ========== TAB 4: LADDER ========== */}
         {activeTab === 'ladder' && (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div class="panel-section-head">
               <div>
-                <div style={{ fontWeight: 700, color: 'var(--text-bright)' }}>连板 / 涨停梯队</div>
-                <div class="text-muted" style={{ fontSize: '11px' }}>
+                <div class="panel-section-title">连板 / 涨停梯队</div>
+                <div class="panel-section-sub num">
                   {isBlindHidden ? '盲测中已隐藏' : `${cursorDate || '--'} · 点击个股切换主图`}
                 </div>
               </div>
-              {!isBlindHidden && <span class="badge badge-muted">{ladder.length} 只</span>}
+              {!isBlindHidden && <span class="badge badge-muted num">{ladder.length} 只</span>}
             </div>
 
             {isBlindHidden ? (
-              <div class="empty-state">
-                盲测训练期间已隐藏个股梯队以防泄露标的与日期，揭晓后即可查看。
-              </div>
+              <EmptyState
+                icon={<EyeOff size={18} strokeWidth={1.6} />}
+                title="梯队信息已隐藏"
+                description="盲测期间屏蔽当日个股梯队以防泄露标的，揭晓答案后即可查看"
+              />
             ) : (
               <>
-                <div style={{ display: 'flex', gap: '4px' }}>
+                <div class="seg-group" style={{ width: '100%' }}>
                   {(
                     [
                       ['all', `全部 ${ladder.length}`],
@@ -541,7 +597,7 @@ export function RightPanel({
                     <button
                       key={k}
                       type="button"
-                      class={`btn btn-sm ${ladderFilter === k ? 'btn-active' : ''}`}
+                      class={`seg-btn num ${ladderFilter === k ? 'active' : ''}`}
                       style={{ flex: 1 }}
                       onClick={() => setLadderFilter(k)}
                     >
@@ -550,18 +606,25 @@ export function RightPanel({
                   ))}
                 </div>
 
-                {ladderLoading ? (
-                  <div class="empty-state">梯队加载中...</div>
+                {ladderLoading && ladder.length === 0 ? (
+                  <SkeletonRows rows={7} />
                 ) : filteredLadder.length === 0 ? (
-                  <div class="empty-state">当日无符合条件的涨停/炸板个股</div>
+                  <EmptyState
+                    compact
+                    icon={<Flame size={18} strokeWidth={1.6} />}
+                    title="无符合条件的个股"
+                    description="当前筛选维度下没有涨停或炸板记录"
+                    actionLabel={ladderFilter !== 'all' ? '查看全部梯队' : undefined}
+                    onAction={ladderFilter !== 'all' ? () => setLadderFilter('all') : undefined}
+                  />
                 ) : (
                   <table class="data-table">
                     <thead>
                       <tr>
                         <th>股票</th>
                         <th>板</th>
-                        <th>涨幅</th>
-                        <th>成交/换手</th>
+                        <th class="td-right">涨幅</th>
+                        <th class="td-right">成交/换手</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -574,11 +637,6 @@ export function RightPanel({
                               onSelectSymbol(s.code, s.name);
                             }
                           }}
-                          title={
-                            isReplayOrBlind
-                              ? '回放中可点击右侧按钮或退出回放后切换'
-                              : `点击切换主图到 ${s.name}`
-                          }
                         >
                           <td>
                             <div style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
@@ -597,17 +655,17 @@ export function RightPanel({
                               <span class="badge badge-up">首板</span>
                             )}
                           </td>
-                          <td class={pctColorClass(s.pctChg)} style={{ fontWeight: 600 }}>
+                          <td class={`td-right ${pctColorClass(s.pctChg)}`} style={{ fontWeight: 600 }}>
                             {formatPct(s.pctChg)}
                           </td>
-                          <td>
+                          <td class="td-right">
                             <div>{formatAmount(s.amount)}</div>
                             <div
                               style={{
-                                display: 'flex',
+                                display: 'inline-flex',
                                 alignItems: 'center',
-                                justifyContent: 'space-between',
-                                gap: '4px',
+                                justifyContent: 'flex-end',
+                                gap: '5px',
                               }}
                             >
                               <span class="text-muted" style={{ fontSize: '10px' }}>
@@ -617,13 +675,20 @@ export function RightPanel({
                                 <button
                                   type="button"
                                   class="text-accent"
-                                  style={{ fontSize: '10px' }}
-                                  title="用该股当天开启分时回放"
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '2px',
+                                    fontSize: '10px',
+                                    fontWeight: 600,
+                                  }}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onOpenMinuteReplayFromLadder(s.code, s.name, cursorDate);
                                   }}
+                                  {...tip('开启该股当日分时回放')}
                                 >
+                                  <Play size={9} strokeWidth={2.2} fill="currentColor" />
                                   分时
                                 </button>
                               )}

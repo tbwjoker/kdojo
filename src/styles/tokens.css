@@ -1,0 +1,187 @@
+/* ==========================================================================
+   KDojo Design Tokens — TradingView Desktop × Linear × Raycast Aesthetic
+   4/8px spacing grid · Single primary accent · A-Share Red Up / Green Down
+   ========================================================================== */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Surface Hierarchy */
+  --bg-canvas: #0d1017;
+  --bg-surface: #12161f;
+  --bg-panel: #171c27;
+  --bg-elevated: #1d2331;
+  --bg-hover: #242b3c;
+  --bg-input: #0e121a;
+  --bg-backdrop: rgba(6, 8, 12, 0.72);
+
+  /* Border Hierarchy */
+  --border-subtle: rgba(255, 255, 255, 0.055);
+  --border: #222836;
+  --border-strong: #2f384a;
+  --border-focus: rgba(59, 130, 246, 0.55);
+
+  /* Text Hierarchy (WCAG AA compliant on dark surfaces) */
+  --text-bright: #f2f5fa;
+  --text-primary: #d4dbe6;
+  --text-secondary: #909aab;
+  --text-muted: #768096;
+
+  /* Single Primary Accent (Cobalt Blue) */
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-text: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-border: rgba(59, 130, 246, 0.36);
+  --bg-active: rgba(59, 130, 246, 0.14);
+
+  /* Market Semantic Colors — A-Share Standard (Red Up / Green Down) */
+  --up: #f23645;
+  --up-hover: #ff4757;
+  --up-text: #ff5564;
+  --up-soft: rgba(242, 54, 69, 0.14);
+  --up-border: rgba(242, 54, 69, 0.34);
+
+  --down: #089981;
+  --down-hover: #0ab095;
+  --down-text: #22c7a9;
+  --down-soft: rgba(8, 153, 129, 0.14);
+  --down-border: rgba(8, 153, 129, 0.34);
+
+  /* Restrained Domain Status Tones (Warning / Broken-board / Board Height) */
+  --warn: #e5a00d;
+  --warn-text: #f3b83a;
+  --warn-soft: rgba(229, 160, 13, 0.13);
+  --warn-border: rgba(229, 160, 13, 0.32);
+
+  --series-board: #a78bfa;
+  --series-board-soft: rgba(167, 139, 250, 0.14);
+  --series-board-border: rgba(167, 139, 250, 0.32);
+  --series-secondary: #56b4f9;
+
+  /* Skeleton Shimmer */
+  --skeleton-base: #191f2c;
+  --skeleton-shine: #232b3c;
+
+  /* Ambient Brand Glows (First-Run Stage) */
+  --wizard-glow-up: rgba(242, 54, 69, 0.085);
+  --wizard-glow-accent: rgba(59, 130, 246, 0.08);
+  --wizard-logo-glow: rgba(242, 54, 69, 0.22);
+
+  /* Text on Solid Fill Buttons */
+  --text-on-solid: #ffffff;
+  --kbd-bg: rgba(255, 255, 255, 0.06);
+  --kbd-on-solid-bg: rgba(0, 0, 0, 0.22);
+  --kbd-on-solid-border: rgba(255, 255, 255, 0.28);
+
+  /* Elevation & Shadows */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.34);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
+  --font-mono: 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Spacing Scale (4/8px Grid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Border Radius */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-med: 180ms;
+
+  /* Layout Dimensions */
+  --topbar-h: 44px;
+  --rail-w: 44px;
+  --right-panel-w: 312px;
+  --z-chrome: 20;
+  --z-topbar: 30;
+  --z-modal: 100;
+  --z-toast: 200;
+  --z-tooltip: 300;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-canvas: #ffffff;
+  --bg-surface: #f7f8fb;
+  --bg-panel: #ffffff;
+  --bg-elevated: #eff2f8;
+  --bg-hover: #e7ebf4;
+  --bg-input: #f7f8fb;
+  --bg-backdrop: rgba(15, 23, 42, 0.38);
+
+  --border-subtle: rgba(15, 23, 42, 0.06);
+  --border: #e2e6ef;
+  --border-strong: #cbd2e0;
+  --border-focus: rgba(37, 99, 235, 0.45);
+
+  --text-bright: #0f172a;
+  --text-primary: #1e293b;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-text: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-border: rgba(37, 99, 235, 0.3);
+  --bg-active: rgba(37, 99, 235, 0.1);
+
+  --up: #f23645;
+  --up-hover: #dc2636;
+  --up-text: #d92638;
+  --up-soft: rgba(242, 54, 69, 0.1);
+  --up-border: rgba(242, 54, 69, 0.28);
+
+  --down: #089981;
+  --down-hover: #067f6b;
+  --down-text: #06806c;
+  --down-soft: rgba(8, 153, 129, 0.1);
+  --down-border: rgba(8, 153, 129, 0.28);
+
+  --warn: #d97706;
+  --warn-text: #b45309;
+  --warn-soft: rgba(217, 119, 6, 0.1);
+  --warn-border: rgba(217, 119, 6, 0.28);
+
+  --series-board: #7c3aed;
+  --series-board-soft: rgba(124, 58, 237, 0.1);
+  --series-board-border: rgba(124, 58, 237, 0.28);
+  --series-secondary: #0284c7;
+
+  --skeleton-base: #eef1f7;
+  --skeleton-shine: #e2e7f0;
+
+  --wizard-glow-up: rgba(242, 54, 69, 0.06);
+  --wizard-glow-accent: rgba(37, 99, 235, 0.06);
+  --wizard-logo-glow: rgba(242, 54, 69, 0.14);
+
+  --text-on-solid: #ffffff;
+  --kbd-bg: rgba(15, 23, 42, 0.05);
+  --kbd-on-solid-bg: rgba(0, 0, 0, 0.18);
+  --kbd-on-solid-border: rgba(255, 255, 255, 0.34);
+
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-sm: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 10px 26px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 22px 50px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+}

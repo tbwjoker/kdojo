@@ -1,6 +1,19 @@
 import { useState } from 'preact/hooks';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  EyeOff,
+  FolderOpen,
+  Loader2,
+  Rewind,
+  ShieldCheck,
+} from 'lucide-preact';
+import logoSvg from '../assets/logo.svg';
 import { backend } from '../api/backend';
 import type { MetaInfo, Settings } from '../api/types';
+import { TopProgressBar } from './UiPrimitives';
 
 interface FirstRunWizardProps {
   onCompleted: (settings: Settings, meta: MetaInfo) => void;
@@ -21,7 +34,7 @@ export function FirstRunWizard({
   const validateAndEnter = async (targetDir: string) => {
     const dir = targetDir.trim();
     if (!dir) {
-      setError('请先选择或输入数据仓库目录 (store)');
+      setError('请先选择本地行情数据仓库目录（store）');
       return;
     }
     setValidating(true);
@@ -52,54 +65,62 @@ export function FirstRunWizard({
 
   return (
     <div class="wizard-screen">
-      <div class="wizard-card">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span class="brand-logo" style={{ width: '32px', height: '32px', fontSize: '16px' }}>
-            复
+      <div class="wizard-drag-strip" data-tauri-drag-region />
+      <div class="wizard-grid-bg" aria-hidden="true" />
+
+      <div class="wizard-stage">
+        {/* Brand Identity */}
+        <div class="wizard-logo-frame">
+          <img src={logoSvg} alt="KDojo" draggable={false} />
+        </div>
+
+        <div>
+          <h1 class="wizard-brand-title">KDojo</h1>
+          <p class="wizard-tagline">面向 A 股短线交易者的专业复盘与盘感训练桌面端</p>
+        </div>
+
+        <div class="wizard-features">
+          <span class="wizard-feature-pill">
+            <Rewind size={12} strokeWidth={1.8} class="text-warn" />
+            多周期 K 线回放
           </span>
-          <div>
-            <h2 style={{ margin: 0, fontSize: '18px', color: 'var(--text-bright)' }}>
-              欢迎使用 KDojo
-            </h2>
-            <div class="text-muted" style={{ fontSize: '12px' }}>
-              A 股专业看盘、情绪周期与盲测盘感训练桌面端
-            </div>
-          </div>
+          <span class="wizard-feature-pill">
+            <Activity size={12} strokeWidth={1.8} class="text-up" />
+            市场情绪周期
+          </span>
+          <span class="wizard-feature-pill">
+            <EyeOff size={12} strokeWidth={1.8} class="text-accent" />
+            无泄密盲测训练
+          </span>
         </div>
 
-        <div
-          style={{
-            background: 'var(--bg-canvas)',
-            border: '1px solid var(--border)',
-            borderRadius: '6px',
-            padding: '12px 14px',
-            fontSize: '12px',
-            color: 'var(--text-secondary)',
-            lineHeight: 1.6,
-          }}
-        >
-          <div style={{ fontWeight: 600, color: 'var(--text-bright)', marginBottom: '4px' }}>
-            第一步：选择本地行情数据仓库（store 目录）
-          </div>
-          目录需包含由 builder 构建的 Parquet 数据文件：
-          <div class="mono" style={{ marginTop: '6px', fontSize: '11.5px', color: 'var(--text-muted)' }}>
-            daily/&lt;YYYY&gt;.parquet · daily_flags/ · sentiment.parquet · minute/ · names.parquet · factors.parquet
-          </div>
-          <div style={{ marginTop: '6px', fontSize: '11.5px' }}>
-            自选、画线与判断日志均单独存放在应用本地数据库，绝不修改您的 store 目录。
-          </div>
-        </div>
+        {/* Interactive Store Selector Card */}
+        <div class="wizard-action-box">
+          <TopProgressBar active={validating} />
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <label class="kv-label" style={{ fontSize: '12px' }}>
-            数据目录路径
-          </label>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <button
+            type="button"
+            class="wizard-drop-btn"
+            disabled={validating}
+            onClick={() => void handleBrowse()}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '10px' }}>
+              <FolderOpen size={18} strokeWidth={1.8} />
+              <span>{validating ? '正在校验数据目录...' : '选择本地数据目录 (store)'}</span>
+            </span>
+            {validating ? (
+              <Loader2 size={16} strokeWidth={2} class="kd-spin" />
+            ) : (
+              <ArrowRight size={16} strokeWidth={2} />
+            )}
+          </button>
+
+          <div class="wizard-path-bar">
             <input
               type="text"
               class="input mono"
-              style={{ flex: 1, height: '34px' }}
-              placeholder={isMock ? '/mock/kdojo-store' : '点击右侧选择本地 store 文件夹...'}
+              style={{ flex: 1, height: '32px', fontSize: '11.5px' }}
+              placeholder={isMock ? '/mock/kdojo-store' : '或直接粘贴本地 store 路径后回车...'}
               value={pathInput}
               onInput={(e) => setPathInput((e.target as HTMLInputElement).value)}
               onKeyDown={(e) => {
@@ -109,46 +130,51 @@ export function FirstRunWizard({
             <button
               type="button"
               class="btn"
-              style={{ height: '34px' }}
-              disabled={validating}
-              onClick={() => void handleBrowse()}
+              style={{ height: '32px' }}
+              disabled={validating || !pathInput.trim()}
+              onClick={() => void validateAndEnter(pathInput)}
             >
-              选择目录...
+              进入
             </button>
           </div>
-        </div>
 
-        {error && (
-          <div
-            style={{
-              padding: '8px 12px',
-              borderRadius: '5px',
-              background: 'var(--up-soft)',
-              border: '1px solid var(--up)',
-              color: 'var(--up-bright)',
-              fontSize: '12px',
-            }}
-          >
-            {error}
+          <div style={{ fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+            需包含由数据构建器生成的 Parquet 仓库（
+            <span class="mono">daily/</span> · <span class="mono">sentiment.parquet</span> ·{' '}
+            <span class="mono">minute/</span> · <span class="mono">names.parquet</span>）
           </div>
-        )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
-          {canCancel && onCancel && (
-            <button type="button" class="btn" onClick={onCancel}>
-              返回主界面
-            </button>
+          {error && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--up-soft)',
+                border: '1px solid var(--up-border)',
+                color: 'var(--up-text)',
+                fontSize: '12px',
+              }}
+            >
+              <AlertCircle size={14} strokeWidth={1.8} style={{ flexShrink: 0 }} />
+              <span>{error}</span>
+            </div>
           )}
-          <button
-            type="button"
-            class="btn btn-primary"
-            style={{ height: '34px', padding: '0 18px' }}
-            disabled={validating}
-            onClick={() => void validateAndEnter(pathInput)}
-          >
-            {validating ? '正在校验目录...' : '校验并进入看盘'}
-          </button>
         </div>
+
+        <div class="wizard-footnote">
+          <ShieldCheck size={13} strokeWidth={1.7} />
+          <span>只读访问本地数据仓库，自选、画线与判断日志均独立存储</span>
+        </div>
+
+        {canCancel && onCancel && (
+          <button type="button" class="btn btn-ghost btn-sm" onClick={onCancel}>
+            <ArrowLeft size={13} strokeWidth={1.8} />
+            返回主界面
+          </button>
+        )}
       </div>
     </div>
   );

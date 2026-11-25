@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <defs>
+    <linearGradient id="kd-bg" x1="16" y1="1" x2="16" y2="31" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C2230" />
+      <stop offset="100%" stop-color="#0D1017" />
+    </linearGradient>
+    <linearGradient id="kd-torii" x1="16" y1="5" x2="16" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="100%" stop-color="#CBD5E1" />
+    </linearGradient>
+    <linearGradient id="kd-candle" x1="16" y1="14" x2="16" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF4D5D" />
+      <stop offset="100%" stop-color="#DC2636" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded obsidian tile -->
+  <rect x="1" y="1" width="30" height="30" rx="7.5" fill="url(#kd-bg)" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1" />
+
+  <!-- Subtle radial ember behind candlestick -->
+  <circle cx="16" cy="20" r="7.5" fill="#F23645" fill-opacity="0.14" />
+
+  <!-- Dojo Torii upper lintel (kasagi: gentle upward-swept eaves) -->
+  <path d="M4.8 6.4 Q16 8.6 27.2 6.4 L26.2 9.4 Q16 10.9 5.8 9.4 Z" fill="url(#kd-torii)" />
+
+  <!-- Dojo Torii lower tie-beam (nuki) -->
+  <rect x="6.5" y="11.8" width="19" height="1.8" rx="0.6" fill="#CBD5E1" />
+
+  <!-- Dojo Torii pillars -->
+  <rect x="8.6" y="9.2" width="2.5" height="16.6" rx="0.8" fill="url(#kd-torii)" />
+  <rect x="20.9" y="9.2" width="2.5" height="16.6" rx="0.8" fill="url(#kd-torii)" />
+
+  <!-- Central bullish K-line candlestick (crisp slender wick + geometric body) -->
+  <rect x="15.35" y="14.6" width="1.3" height="11.6" rx="0.65" fill="#FF5A6A" />
+  <rect x="13.5" y="16.8" width="5" height="6.8" rx="1.1" fill="url(#kd-candle)" />
+</svg>

@@ -1,4 +1,14 @@
 import { useState } from 'preact/hooks';
+import {
+  BarChart2,
+  Check,
+  ChevronDown,
+  ClipboardList,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-preact';
 import type {
   JournalAction,
   JournalEntry,
@@ -16,6 +26,8 @@ import {
   formatSentimentTierLabel,
   pctColorClass,
 } from '../utils/format';
+import { tip } from './Tooltip';
+import { EmptyState, SkeletonRows, TopProgressBar } from './UiPrimitives';
 
 interface BottomPanelProps {
   height: number;
@@ -28,6 +40,7 @@ interface BottomPanelProps {
   onSelectEntry: (e: JournalEntry) => void;
   onDeleteEntry: (id: number) => void;
   onJumpSymbol: (code: string, name?: string) => void;
+  onStartBlindTest: () => void;
   onCollapse: () => void;
   onStartResize: (e: MouseEvent) => void;
 }
@@ -46,8 +59,8 @@ function StatGroupCard({
     <div class="stat-card">
       <h4>{title}</h4>
       {rows.length === 0 ? (
-        <div class="text-muted" style={{ fontSize: '11.5px' }}>
-          暂无统计数据
+        <div class="text-muted" style={{ fontSize: '11.5px', padding: '6px 0' }}>
+          暂无统计样本
         </div>
       ) : (
         rows.map(([key, b]) => {
@@ -56,7 +69,7 @@ function StatGroupCard({
           return (
             <div key={key} class="bar-row">
               <div class="bar-head">
-                <span>{labelFn(key)}</span>
+                <span class="text-secondary">{labelFn(key)}</span>
                 <span class="num">
                   <b class={pct >= 50 ? 'text-up' : 'text-down'}>{pct.toFixed(1)}%</b>{' '}
                   <span class="text-muted">
@@ -86,12 +99,15 @@ export function BottomPanel({
   onSelectEntry,
   onDeleteEntry,
   onJumpSymbol,
+  onStartBlindTest,
   onCollapse,
   onStartResize,
 }: BottomPanelProps) {
   const [modeFilter, setModeFilter] = useState<'all' | JournalMode>('all');
   const [actionFilter, setActionFilter] = useState<'all' | JournalAction>('all');
   const [keyword, setKeyword] = useState('');
+
+  const hasFilter = modeFilter !== 'all' || actionFilter !== 'all' || keyword.trim().length > 0;
 
   const filtered = entries.filter((e) => {
     if (modeFilter !== 'all' && e.mode !== modeFilter) return false;
@@ -108,37 +124,45 @@ export function BottomPanel({
 
   return (
     <>
-      <div class="bottom-resizer" onMouseDown={onStartResize} title="拖拽调整底部面板高度" />
+      <div class="bottom-resizer" onMouseDown={onStartResize} {...tip('拖拽调整高度', undefined, 'top')} />
       <section class="bottom-panel" style={{ height: `${height}px` }}>
+        <TopProgressBar active={loading} />
+
         <div class="bottom-header">
-          <button
-            type="button"
-            class={`tb-btn ${activeTab === 'journal' ? 'active' : ''}`}
-            style={{ height: '24px' }}
-            onClick={() => onChangeTab('journal')}
-          >
-            判断日志 ({entries.length})
-          </button>
-          <button
-            type="button"
-            class={`tb-btn ${activeTab === 'stats' ? 'active' : ''}`}
-            style={{ height: '24px' }}
-            onClick={() => onChangeTab('stats')}
-          >
-            胜率统计
-            {stats && stats.total.evaluated > 0 && (
-              <span class={totalAcc >= 50 ? 'text-up' : 'text-down'}>
-                {totalAcc.toFixed(1)}%
-              </span>
-            )}
-          </button>
+          <div class="seg-group" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'journal'}
+              class={`seg-btn ${activeTab === 'journal' ? 'active' : ''}`}
+              onClick={() => onChangeTab('journal')}
+            >
+              <ClipboardList size={12} strokeWidth={1.8} />
+              <span>判断日志</span>
+              <span class="text-muted num">{entries.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'stats'}
+              class={`seg-btn ${activeTab === 'stats' ? 'active' : ''}`}
+              onClick={() => onChangeTab('stats')}
+            >
+              <BarChart2 size={12} strokeWidth={1.8} />
+              <span>胜率统计</span>
+              {stats && stats.total.evaluated > 0 && (
+                <span class={`num ${totalAcc >= 50 ? 'text-up' : 'text-down'}`}>
+                  {totalAcc.toFixed(1)}%
+                </span>
+              )}
+            </button>
+          </div>
 
           {activeTab === 'journal' && (
             <>
               <div class="tb-divider" />
               <select
-                class="tb-select"
-                style={{ height: '22px', fontSize: '11px' }}
+                class="tb-select tb-select-sm"
                 value={modeFilter}
                 onChange={(e) =>
                   setModeFilter((e.target as HTMLSelectElement).value as 'all' | JournalMode)
@@ -150,8 +174,7 @@ export function BottomPanel({
                 <option value="free">自由回放</option>
               </select>
               <select
-                class="tb-select"
-                style={{ height: '22px', fontSize: '11px' }}
+                class="tb-select tb-select-sm"
                 value={actionFilter}
                 onChange={(e) =>
                   setActionFilter((e.target as HTMLSelectElement).value as 'all' | JournalAction)
@@ -164,14 +187,17 @@ export function BottomPanel({
                   </option>
                 ))}
               </select>
-              <input
-                type="text"
-                class="input input-sm"
-                style={{ height: '22px', width: '150px' }}
-                placeholder="搜代码/备注..."
-                value={keyword}
-                onInput={(e) => setKeyword((e.target as HTMLInputElement).value)}
-              />
+              <div class="input-icon-wrap">
+                <Search size={12} strokeWidth={1.8} class="input-ic" />
+                <input
+                  type="text"
+                  class="input input-sm"
+                  style={{ width: '156px' }}
+                  placeholder="搜代码 / 备注..."
+                  value={keyword}
+                  onInput={(e) => setKeyword((e.target as HTMLInputElement).value)}
+                />
+              </div>
             </>
           )}
 
@@ -179,30 +205,48 @@ export function BottomPanel({
 
           <button
             type="button"
-            class="btn btn-sm"
-            style={{ height: '22px' }}
+            class="btn btn-sm btn-ghost btn-icon-sm"
             disabled={loading}
             onClick={onRefresh}
+            {...tip('刷新日志与统计', undefined, 'top')}
           >
-            {loading ? '刷新中' : '刷新'}
+            <RefreshCw size={13} strokeWidth={1.75} class={loading ? 'kd-spin' : ''} />
           </button>
           <button
             type="button"
-            class="btn btn-sm"
-            style={{ height: '22px' }}
+            class="btn btn-sm btn-ghost btn-icon-sm"
             onClick={onCollapse}
-            title="收起底部面板"
+            {...tip('收起底部面板', undefined, 'top')}
           >
-            ✕
+            <ChevronDown size={14} strokeWidth={1.8} />
           </button>
         </div>
 
         <div class="bottom-body">
           {activeTab === 'journal' ? (
-            filtered.length === 0 ? (
-              <div class="empty-state">
-                暂无判断日志 —— 在「回放」模拟买卖或「盲测训练」中提交判断后会自动记录于此
-              </div>
+            loading && entries.length === 0 ? (
+              <SkeletonRows rows={4} />
+            ) : filtered.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<ClipboardList size={18} strokeWidth={1.6} />}
+                title={hasFilter ? '没有匹配的日志记录' : '暂无判断日志'}
+                description={
+                  hasFilter
+                    ? '当前筛选条件下暂无结果，可重置筛选查看全部记录'
+                    : '在回放模拟买卖或盲测训练中提交判断后，系统会自动评估次日结果'
+                }
+                actionLabel={hasFilter ? '清空筛选' : '开始盲测训练'}
+                onAction={
+                  hasFilter
+                    ? () => {
+                        setModeFilter('all');
+                        setActionFilter('all');
+                        setKeyword('');
+                      }
+                    : onStartBlindTest
+                }
+              />
             ) : (
               <table class="data-table">
                 <thead>
@@ -210,13 +254,13 @@ export function BottomPanel({
                     <th>#</th>
                     <th>模式</th>
                     <th>标的</th>
-                    <th>日期/时刻</th>
+                    <th>日期 / 时刻</th>
                     <th>操作</th>
                     <th>信心</th>
                     <th>情绪快照</th>
-                    <th>结果 (次日)</th>
+                    <th>次日结果</th>
                     <th>备注</th>
-                    <th>操作</th>
+                    <th class="td-right" />
                   </tr>
                 </thead>
                 <tbody>
@@ -232,7 +276,7 @@ export function BottomPanel({
                           <span
                             class={`badge ${
                               e.mode === 'daily'
-                                ? 'badge-purple'
+                                ? 'badge-board'
                                 : e.mode === 'minute'
                                 ? 'badge-warn'
                                 : 'badge-accent'
@@ -257,7 +301,7 @@ export function BottomPanel({
                             {e.code}
                           </span>
                         </td>
-                        <td>
+                        <td class="mono" style={{ fontSize: '11px' }}>
                           {e.stepDate} {e.stepTime ?? ''}
                         </td>
                         <td>
@@ -265,11 +309,11 @@ export function BottomPanel({
                             {ACTION_LABELS[e.action]}
                           </span>
                         </td>
-                        <td>{e.confidence}/5</td>
+                        <td class="num">{e.confidence}/5</td>
                         <td class="text-muted" style={{ fontSize: '11px' }}>
                           {e.sentimentSnapshot ? (
                             <>
-                              涨停<b class="text-up">{e.sentimentSnapshot.nLimitUp}</b> · 炸板
+                              涨停 <b class="text-up">{e.sentimentSnapshot.nLimitUp}</b> · 炸板{' '}
                               {formatRatePct(e.sentimentSnapshot.brokenRate)} ·{' '}
                               {e.sentimentSnapshot.maxBoard}板
                             </>
@@ -281,26 +325,33 @@ export function BottomPanel({
                           {e.outcome?.available ? (
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                               <b class={pctColorClass(ret)}>{formatPct(ret)}</b>
-                              {e.outcome.correct === true && <span class="badge badge-up">✓ 对</span>}
-                              {e.outcome.correct === false && <span class="badge badge-down">✗ 错</span>}
+                              {e.outcome.correct === true && (
+                                <span class="badge badge-up">
+                                  <Check size={10} strokeWidth={2.4} />对
+                                </span>
+                              )}
+                              {e.outcome.correct === false && (
+                                <span class="badge badge-down">
+                                  <X size={10} strokeWidth={2.4} />错
+                                </span>
+                              )}
                             </span>
                           ) : (
                             <span class="text-muted">待评估</span>
                           )}
                         </td>
                         <td class="td-note text-muted">{e.note || '--'}</td>
-                        <td>
+                        <td class="td-right">
                           <button
                             type="button"
-                            class="text-muted"
-                            style={{ fontSize: '11px' }}
-                            title="删除该条日志"
+                            class="btn btn-sm btn-ghost btn-icon-sm"
                             onClick={(ev) => {
                               ev.stopPropagation();
                               onDeleteEntry(e.id);
                             }}
+                            {...tip('删除该条记录', undefined, 'top')}
                           >
-                            删除
+                            <Trash2 size={12} strokeWidth={1.7} />
                           </button>
                         </td>
                       </tr>
@@ -311,18 +362,18 @@ export function BottomPanel({
             )
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', fontSize: '12px' }}>
-                <span>
-                  总记录：<b>{stats?.total.count ?? 0}</b>
+              <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px' }} class="num">
+                <span class="text-secondary">
+                  总记录 <b class="text-bright">{stats?.total.count ?? 0}</b>
                 </span>
-                <span>
-                  已评估：<b>{stats?.total.evaluated ?? 0}</b>
+                <span class="text-secondary">
+                  已评估 <b class="text-bright">{stats?.total.evaluated ?? 0}</b>
                 </span>
-                <span>
-                  正确数：<b class="text-up">{stats?.total.correct ?? 0}</b>
+                <span class="text-secondary">
+                  正确数 <b class="text-up">{stats?.total.correct ?? 0}</b>
                 </span>
-                <span>
-                  综合胜率：
+                <span class="text-secondary">
+                  综合胜率{' '}
                   <b class={totalAcc >= 50 ? 'text-up' : 'text-down'}>
                     {stats && stats.total.evaluated > 0 ? `${totalAcc.toFixed(1)}%` : '--'}
                   </b>

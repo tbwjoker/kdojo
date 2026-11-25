@@ -9,6 +9,7 @@ import {
 } from 'klinecharts';
 import type { ThemeMode, UpColorMode } from '../api/types';
 import type { ActiveIndicator, SimTradeMark } from '../state/types';
+import { getChartPalette } from './chartTokens';
 
 export interface IndicatorMeta {
   name: string;
@@ -75,7 +76,6 @@ export function computeTimeSharingYAxisRange(
     return defaultRange;
   }
 
-  // Defensive guard if adjustment mode (e.g. hfq) shifted prices far away from unadjusted preClose
   const dataMid = (dataMin + dataMax) / 2;
   if (Math.abs(dataMid - preClose) / preClose > 0.35) {
     return defaultRange;
@@ -128,12 +128,35 @@ export function computeTimeSharingYAxisRange(
   };
 }
 
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
 let _registered = false;
 
 /** Register custom KLineChart v10 overlays and indicators once at startup */
 export function ensureChartExtensionsRegistered(): void {
   if (_registered) return;
   _registered = true;
+
+  const darkPalette = getChartPalette('dark', 'red');
 
   // 1. Custom Overlay: 矩形 / 价格区间 (priceRangeRect)
   registerOverlay({
@@ -162,8 +185,8 @@ export function ensureChartExtensionsRegistered(): void {
           : null;
 
       const isUp = diff >= 0;
-      const strokeColor = isUp ? '#ef5350' : '#26a69a';
-      const fillColor = isUp ? 'rgba(239, 83, 80, 0.14)' : 'rgba(38, 166, 154, 0.14)';
+      const strokeColor = isUp ? darkPalette.up : darkPalette.down;
+      const fillColor = isUp ? darkPalette.upSoft : darkPalette.downSoft;
       const sign = diff > 0 ? '+' : '';
       const labelText = `${sign}${diff.toFixed(2)} (${sign}${pct.toFixed(2)}%)${
         barSpan !== null ? ` · ${barSpan}根` : ''
@@ -186,21 +209,22 @@ export function ensureChartExtensionsRegistered(): void {
           ignoreEvent: true,
           attrs: {
             x: x + width / 2,
-            y: isUp ? y - 6 : y + height + 16,
+            y: isUp ? y - 6 : y + height + 18,
             text: labelText,
             align: 'center',
             baseline: 'bottom',
           },
           styles: {
-            color: '#f8fafc',
+            color: darkPalette.textOnSolid,
             backgroundColor: strokeColor,
-            paddingLeft: 6,
-            paddingRight: 6,
+            paddingLeft: 7,
+            paddingRight: 7,
             paddingTop: 3,
             paddingBottom: 3,
-            borderRadius: 3,
+            borderRadius: 4,
             size: 11,
             weight: '600',
+            family: darkPalette.monoFamily,
           },
         },
       ];
@@ -232,17 +256,18 @@ export function ensureChartExtensionsRegistered(): void {
             baseline: 'bottom',
           },
           styles: {
-            color: '#f8fafc',
-            backgroundColor: 'rgba(41, 98, 255, 0.92)',
-            borderColor: '#60a5fa',
+            color: darkPalette.textOnSolid,
+            backgroundColor: darkPalette.accent,
+            borderColor: darkPalette.accentBorder,
             borderSize: 1,
             borderRadius: 4,
             paddingLeft: 8,
             paddingRight: 8,
             paddingTop: 4,
             paddingBottom: 4,
-            size: 12,
+            size: 11.5,
             weight: '500',
+            family: darkPalette.fontFamily,
           },
         },
       ];
@@ -272,9 +297,9 @@ export function ensureChartExtensionsRegistered(): void {
       if (!dataList.length || !result.length) return false;
 
       ctx.save();
-      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.font = `600 9.5px ${darkPalette.fontFamily}`;
       ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
+      ctx.textBaseline = 'middle';
 
       const from = Math.max(0, range.from);
       const to = Math.min(dataList.length - 1, range.to);
@@ -288,30 +313,16 @@ export function ensureChartExtensionsRegistered(): void {
         if (x < bounding.left || x > bounding.left + bounding.width) continue;
 
         const label = flag.board >= 2 ? `${flag.board}板` : '涨';
-        const pillW = flag.board >= 2 ? 22 : 16;
+        const pillW = flag.board >= 2 ? 24 : 16;
         const pillH = 14;
         const py = Math.max(bounding.top + pillH + 2, yHigh - 5);
 
-        // Draw crisp micro-badge above limit-up candle
-        ctx.fillStyle = flag.board >= 3 ? '#ff2e63' : '#ff6d00';
-        ctx.beginPath();
-        const rx = x - pillW / 2;
-        const ry = py - pillH;
-        const r = 3;
-        ctx.moveTo(rx + r, ry);
-        ctx.lineTo(rx + pillW - r, ry);
-        ctx.quadraticCurveTo(rx + pillW, ry, rx + pillW, ry + r);
-        ctx.lineTo(rx + pillW, ry + pillH - r);
-        ctx.quadraticCurveTo(rx + pillW, ry + pillH, rx + pillW - r, ry + pillH);
-        ctx.lineTo(rx + r, ry + pillH);
-        ctx.quadraticCurveTo(rx, ry + pillH, rx, ry + pillH - r);
-        ctx.lineTo(rx, ry + r);
-        ctx.quadraticCurveTo(rx, ry, rx + r, ry);
-        ctx.closePath();
+        ctx.fillStyle = flag.board >= 3 ? darkPalette.limitUpHigh : darkPalette.limitUpSingle;
+        drawRoundedRectPath(ctx, x - pillW / 2, py - pillH, pillW, pillH, 3);
         ctx.fill();
 
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(label, x, py - 1);
+        ctx.fillStyle = darkPalette.textOnSolid;
+        ctx.fillText(label, x, py - pillH / 2 + 0.5);
       }
       ctx.restore();
       return true;
@@ -326,10 +337,10 @@ export function ensureChartExtensionsRegistered(): void {
     figures: [
       {
         key: 'avg',
-        title: '均价: ',
+        title: '均价 ',
         type: 'line',
         styles: () => ({
-          color: '#f59e0b',
+          color: darkPalette.timeSharingAvg,
           size: 1.5,
           style: 'solid',
         }),
@@ -351,23 +362,18 @@ export function ensureChartExtensionsRegistered(): void {
       const ext = indicator.extendData;
       if (!ext) return false;
 
-      const isLight = ext.theme === 'light';
-      const upHex = ext.upColor === 'green' ? '#26a69a' : '#ef5350';
-      const downHex = ext.upColor === 'green' ? '#ef5350' : '#26a69a';
-      const preCloseHex = isLight ? '#64748b' : '#94a3b8';
-      const pillBg = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(19, 23, 34, 0.88)';
-      const pillH = 16;
+      const pal = getChartPalette(ext.theme ?? 'dark', ext.upColor ?? 'red');
+      const pillH = 17;
 
-      // Track vertical intervals of placed pills to avoid overlap
       const placedYs: number[] = [];
       const resolvePillY = (desiredTop: number): number => {
-        const minY = bounding.top + 3;
-        const maxY = bounding.top + bounding.height - pillH - 3;
+        const minY = bounding.top + 4;
+        const maxY = bounding.top + bounding.height - pillH - 4;
         let top = Math.max(minY, Math.min(maxY, desiredTop));
         for (const used of placedYs) {
-          if (Math.abs(top - used) < pillH + 2) {
-            const below = used + pillH + 2;
-            const above = used - pillH - 2;
+          if (Math.abs(top - used) < pillH + 3) {
+            const below = used + pillH + 3;
+            const above = used - pillH - 3;
             if (below <= maxY) top = below;
             else if (above >= minY) top = above;
           }
@@ -378,35 +384,24 @@ export function ensureChartExtensionsRegistered(): void {
 
       const drawPill = (text: string, color: string, desiredTop: number) => {
         ctx.save();
-        ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-        const tw = Math.ceil(ctx.measureText(text).width) + 10;
-        const bx = bounding.left + bounding.width - tw - 4;
+        ctx.font = `600 10px ${pal.monoFamily}`;
+        const tw = Math.ceil(ctx.measureText(text).width) + 12;
+        const bx = bounding.left + bounding.width - tw - 6;
         const by = resolvePillY(desiredTop);
 
-        ctx.fillStyle = pillBg;
+        ctx.fillStyle = pal.timeSharingPillBg;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1;
-        ctx.beginPath();
-        const r = 3;
-        ctx.moveTo(bx + r, by);
-        ctx.lineTo(bx + tw - r, by);
-        ctx.quadraticCurveTo(bx + tw, by, bx + tw, by + r);
-        ctx.lineTo(bx + tw, by + pillH - r);
-        ctx.quadraticCurveTo(bx + tw, by + pillH, bx + tw - r, by + pillH);
-        ctx.lineTo(bx + r, by + pillH);
-        ctx.quadraticCurveTo(bx, by + pillH, bx, by + pillH - r);
-        ctx.lineTo(bx, by + r);
-        ctx.quadraticCurveTo(bx, by, bx + r, by);
-        ctx.closePath();
+        drawRoundedRectPath(ctx, bx, by, tw, pillH, 4);
         ctx.fill();
-        ctx.globalAlpha = 0.5;
+        ctx.globalAlpha = 0.45;
         ctx.stroke();
         ctx.globalAlpha = 1;
 
         ctx.fillStyle = color;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(text, bx + 5, by + pillH / 2 + 0.5);
+        ctx.fillText(text, bx + 6, by + pillH / 2 + 0.5);
         ctx.restore();
       };
 
@@ -426,6 +421,7 @@ export function ensureChartExtensionsRegistered(): void {
           const clampedY = Math.max(topEdge + 1, Math.min(bottomEdge - 1, y));
           ctx.save();
           ctx.strokeStyle = color;
+          ctx.globalAlpha = 0.65;
           ctx.lineWidth = 1;
           ctx.setLineDash(dash);
           ctx.beginPath();
@@ -436,17 +432,16 @@ export function ensureChartExtensionsRegistered(): void {
 
           drawPill(`${label} ${price.toFixed(2)}`, color, clampedY - pillH / 2);
         } else if (edgeKind === 'up' && y < topEdge) {
-          drawPill(`▲ ${label} ${price.toFixed(2)}`, color, topEdge + 4);
+          drawPill(`↑ ${label} ${price.toFixed(2)}`, color, topEdge + 4);
         } else if (edgeKind === 'down' && y > bottomEdge) {
-          drawPill(`▼ ${label} ${price.toFixed(2)}`, color, bottomEdge - pillH - 4);
+          drawPill(`↓ ${label} ${price.toFixed(2)}`, color, bottomEdge - pillH - 4);
         }
       };
 
-      // Draw limits first so top/bottom edge pills claim corners before preClose
-      drawRefLine(ext.limitUp, upHex, '涨停', [3, 3], 'up');
-      drawRefLine(ext.limitDown, downHex, '跌停', [3, 3], 'down');
-      drawRefLine(ext.preClose, preCloseHex, '昨收', [4, 4]);
-      return false; // return false so KLineChart ALSO renders the 'avg' yellow line figure!
+      drawRefLine(ext.limitUp, pal.up, '涨停', [3, 3], 'up');
+      drawRefLine(ext.limitDown, pal.down, '跌停', [3, 3], 'down');
+      drawRefLine(ext.preClose, pal.preCloseLine, '昨收', [4, 4]);
+      return false;
     },
   });
 
@@ -472,13 +467,12 @@ export function ensureChartExtensionsRegistered(): void {
       dataList.forEach((d, idx) => indexByTs.set(d.timestamp, idx));
 
       ctx.save();
-      ctx.font = '700 10px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = `700 10px ${darkPalette.monoFamily}`;
       ctx.textAlign = 'center';
 
       for (const tr of trades) {
         let idx = indexByTs.get(tr.timestamp);
         if (idx === undefined) {
-          // Match nearest bar <= timestamp
           for (let i = dataList.length - 1; i >= 0; i--) {
             if (dataList[i].timestamp <= tr.timestamp) {
               idx = i;
@@ -493,32 +487,34 @@ export function ensureChartExtensionsRegistered(): void {
 
         if (tr.action === 'buy') {
           const yLow = yAxis.convertToPixel(bar.low);
-          const py = Math.min(bounding.top + bounding.height - 16, yLow + 16);
-          ctx.fillStyle = '#ef5350';
+          const py = Math.min(bounding.top + bounding.height - 18, yLow + 16);
+          ctx.fillStyle = darkPalette.up;
           ctx.beginPath();
           ctx.moveTo(x, py - 12);
-          ctx.lineTo(x - 6, py - 3);
-          ctx.lineTo(x + 6, py - 3);
+          ctx.lineTo(x - 5, py - 4);
+          ctx.lineTo(x + 5, py - 4);
           ctx.closePath();
           ctx.fill();
-          ctx.fillRect(x - 8, py - 3, 16, 13);
-          ctx.fillStyle = '#ffffff';
+          drawRoundedRectPath(ctx, x - 9, py - 4, 18, 14, 3);
+          ctx.fill();
+          ctx.fillStyle = darkPalette.textOnSolid;
           ctx.textBaseline = 'middle';
           ctx.fillText('B', x, py + 3.5);
         } else {
           const yHigh = yAxis.convertToPixel(bar.high);
           const py = Math.max(bounding.top + 18, yHigh - 16);
-          ctx.fillStyle = '#26a69a';
+          ctx.fillStyle = darkPalette.down;
           ctx.beginPath();
           ctx.moveTo(x, py + 12);
-          ctx.lineTo(x - 6, py + 3);
-          ctx.lineTo(x + 6, py + 3);
+          ctx.lineTo(x - 5, py + 4);
+          ctx.lineTo(x + 5, py + 4);
           ctx.closePath();
           ctx.fill();
-          ctx.fillRect(x - 8, py - 10, 16, 13);
-          ctx.fillStyle = '#ffffff';
+          drawRoundedRectPath(ctx, x - 9, py - 10, 18, 14, 3);
+          ctx.fill();
+          ctx.fillStyle = darkPalette.textOnSolid;
           ctx.textBaseline = 'middle';
-          ctx.fillText('S', x, py - 3.5);
+          ctx.fillText('S', x, py - 3);
         }
       }
 
@@ -535,17 +531,7 @@ export function buildChartStyles(params: {
   isTimeSharing: boolean;
 }): DeepPartial<Styles> {
   const { theme, upColorMode, candleType, isTimeSharing } = params;
-  const dark = theme === 'dark';
-
-  const upColor = upColorMode === 'red' ? '#ef5350' : '#26a69a';
-  const downColor = upColorMode === 'red' ? '#26a69a' : '#ef5350';
-  const upAlpha = upColorMode === 'red' ? 'rgba(239, 83, 80, 0.72)' : 'rgba(38, 166, 154, 0.72)';
-  const downAlpha = upColorMode === 'red' ? 'rgba(38, 166, 154, 0.72)' : 'rgba(239, 83, 80, 0.72)';
-  const gridColor = dark ? 'rgba(42, 46, 57, 0.55)' : 'rgba(224, 227, 235, 0.85)';
-  const axisLineColor = dark ? '#2a2e39' : '#d6dae4';
-  const axisTextColor = dark ? '#8a919e' : '#5d6575';
-  const crossLineColor = dark ? 'rgba(148, 163, 184, 0.45)' : 'rgba(71, 85, 105, 0.45)';
-  const crossBg = dark ? '#2a2e39' : '#334155';
+  const pal = getChartPalette(theme, upColorMode);
 
   return {
     grid: {
@@ -553,13 +539,13 @@ export function buildChartStyles(params: {
       horizontal: {
         show: true,
         size: 1,
-        color: gridColor,
+        color: pal.gridLine,
         style: 'solid',
       },
       vertical: {
         show: true,
         size: 1,
-        color: gridColor,
+        color: pal.gridLine,
         style: 'solid',
       },
     },
@@ -567,49 +553,49 @@ export function buildChartStyles(params: {
       type: isTimeSharing ? 'area' : candleType,
       bar: {
         compareRule: 'current_open',
-        upColor,
-        downColor,
-        noChangeColor: '#888888',
-        upBorderColor: upColor,
-        downBorderColor: downColor,
-        noChangeBorderColor: '#888888',
-        upWickColor: upColor,
-        downWickColor: downColor,
-        noChangeWickColor: '#888888',
+        upColor: pal.up,
+        downColor: pal.down,
+        noChangeColor: pal.flat,
+        upBorderColor: pal.up,
+        downBorderColor: pal.down,
+        noChangeBorderColor: pal.flat,
+        upWickColor: pal.up,
+        downWickColor: pal.down,
+        noChangeWickColor: pal.flat,
       },
       area: isTimeSharing
         ? {
-            lineSize: 1.8,
-            lineColor: dark ? '#f8fafc' : '#1e293b',
+            lineSize: 1.75,
+            lineColor: pal.timeSharingLine,
             smooth: false,
             value: 'close',
             backgroundColor: [
-              { offset: 0, color: dark ? 'rgba(248, 250, 252, 0.01)' : 'rgba(41, 98, 255, 0.02)' },
-              { offset: 1, color: dark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(41, 98, 255, 0.14)' },
+              { offset: 0, color: pal.timeSharingAreaTop },
+              { offset: 1, color: pal.timeSharingAreaBottom },
             ],
             point: {
               show: true,
-              color: dark ? '#f8fafc' : '#2962ff',
-              radius: 3,
-              rippleColor: 'rgba(248, 250, 252, 0.25)',
+              color: pal.timeSharingLine,
+              radius: 2.5,
+              rippleColor: pal.accentSoft,
               rippleRadius: 7,
               animation: false,
             },
           }
         : {
-            lineSize: 2,
-            lineColor: '#2962ff',
+            lineSize: 1.8,
+            lineColor: pal.accent,
             smooth: false,
             value: 'close',
             backgroundColor: [
-              { offset: 0, color: 'rgba(41, 98, 255, 0.02)' },
-              { offset: 1, color: 'rgba(41, 98, 255, 0.22)' },
+              { offset: 0, color: 'rgba(59, 130, 246, 0.01)' },
+              { offset: 1, color: pal.accentSoft },
             ],
             point: {
               show: false,
-              color: '#2962ff',
+              color: pal.accent,
               radius: 3,
-              rippleColor: 'rgba(41, 98, 255, 0.3)',
+              rippleColor: pal.accentSoft,
               rippleRadius: 6,
               animation: false,
             },
@@ -618,20 +604,22 @@ export function buildChartStyles(params: {
         show: true,
         high: {
           show: !isTimeSharing,
-          color: axisTextColor,
+          color: pal.axisText,
           textSize: 10,
+          textFamily: pal.monoFamily,
         },
         low: {
           show: !isTimeSharing,
-          color: axisTextColor,
+          color: pal.axisText,
           textSize: 10,
+          textFamily: pal.monoFamily,
         },
         last: {
           show: true,
           compareRule: 'current_open',
-          upColor,
-          downColor,
-          noChangeColor: '#888888',
+          upColor: pal.up,
+          downColor: pal.down,
+          noChangeColor: pal.flat,
           line: {
             show: true,
             style: 'dashed',
@@ -640,17 +628,18 @@ export function buildChartStyles(params: {
           },
           text: {
             show: true,
-            size: 11,
-            paddingLeft: 4,
-            paddingRight: 4,
+            size: 10.5,
+            family: pal.monoFamily,
+            paddingLeft: 5,
+            paddingRight: 5,
             paddingTop: 2,
             paddingBottom: 2,
-            color: '#ffffff',
+            borderRadius: 3,
+            color: pal.textOnSolid,
           },
         },
       },
       tooltip: {
-        // Custom HTML OHLCV HUD renders cleanly at the top-left of each pane
         showRule: 'none',
         showType: 'standard',
       },
@@ -658,9 +647,9 @@ export function buildChartStyles(params: {
     indicator: {
       ohlc: {
         compareRule: 'current_open',
-        upColor: upAlpha,
-        downColor: downAlpha,
-        noChangeColor: '#888888',
+        upColor: pal.upVolume,
+        downColor: pal.downVolume,
+        noChangeColor: pal.flat,
       },
       bars: [
         {
@@ -668,9 +657,9 @@ export function buildChartStyles(params: {
           borderStyle: 'solid',
           borderSize: 1,
           borderDashedValue: [2, 2],
-          upColor: upAlpha,
-          downColor: downAlpha,
-          noChangeColor: '#888888',
+          upColor: pal.upVolume,
+          downColor: pal.downVolume,
+          noChangeColor: pal.flat,
         },
       ],
       circles: [
@@ -679,108 +668,117 @@ export function buildChartStyles(params: {
           borderStyle: 'solid',
           borderSize: 1,
           borderDashedValue: [2, 2],
-          upColor: upAlpha,
-          downColor: downAlpha,
-          noChangeColor: '#888888',
+          upColor: pal.upVolume,
+          downColor: pal.downVolume,
+          noChangeColor: pal.flat,
         },
       ],
-      lines: [
-        { color: '#f59e0b', size: 1.2, style: 'solid', smooth: false, dashedValue: [2, 2] },
-        { color: '#38bdf8', size: 1.2, style: 'solid', smooth: false, dashedValue: [2, 2] },
-        { color: '#c084fc', size: 1.2, style: 'solid', smooth: false, dashedValue: [2, 2] },
-        { color: '#f472b6', size: 1.2, style: 'solid', smooth: false, dashedValue: [2, 2] },
-        { color: '#2dd4bf', size: 1.2, style: 'solid', smooth: false, dashedValue: [2, 2] },
-      ],
+      lines: pal.indicatorLines.map((color) => ({
+        color,
+        size: 1.25,
+        style: 'solid' as const,
+        smooth: false,
+        dashedValue: [2, 2],
+      })),
       tooltip: {
         showRule: 'always',
         showType: 'standard',
-        offsetLeft: 8,
-        offsetTop: 4,
+        offsetLeft: 10,
+        offsetTop: 6,
         title: {
           show: true,
           showName: true,
           showParams: true,
-          color: axisTextColor,
-          size: 11,
+          color: pal.axisText,
+          size: 10.5,
+          family: pal.monoFamily,
         },
         legend: {
-          size: 11,
-          color: axisTextColor,
+          size: 10.5,
+          color: pal.axisText,
+          family: pal.monoFamily,
         },
       },
     },
     xAxis: {
       show: true,
-      axisLine: { show: true, color: axisLineColor, size: 1 },
-      tickLine: { show: true, color: axisLineColor, size: 1, length: 3 },
-      tickText: { show: true, color: axisTextColor, size: 11 },
+      axisLine: { show: true, color: pal.axisLine, size: 1 },
+      tickLine: { show: true, color: pal.axisLine, size: 1, length: 3 },
+      tickText: { show: true, color: pal.axisText, size: 10.5, family: pal.monoFamily },
     },
     yAxis: {
       show: true,
-      axisLine: { show: true, color: axisLineColor, size: 1 },
-      tickLine: { show: true, color: axisLineColor, size: 1, length: 3 },
-      tickText: { show: true, color: axisTextColor, size: 11 },
+      axisLine: { show: true, color: pal.axisLine, size: 1 },
+      tickLine: { show: true, color: pal.axisLine, size: 1, length: 3 },
+      tickText: { show: true, color: pal.axisText, size: 10.5, family: pal.monoFamily },
     },
     separator: {
       size: 1,
-      color: axisLineColor,
+      color: pal.axisLine,
       fill: true,
-      activeBackgroundColor: 'rgba(41, 98, 255, 0.25)',
+      activeBackgroundColor: pal.accentSoft,
     },
     crosshair: {
       show: true,
       horizontal: {
         show: true,
-        line: { show: true, style: 'dashed', dashedValue: [4, 3], size: 1, color: crossLineColor },
+        line: { show: true, style: 'dashed', dashedValue: [3, 3], size: 1, color: pal.crosshairLine },
         text: {
           show: true,
-          color: '#f8fafc',
-          size: 11,
-          backgroundColor: crossBg,
-          paddingLeft: 5,
-          paddingRight: 5,
+          color: pal.crosshairText,
+          size: 10.5,
+          family: pal.monoFamily,
+          backgroundColor: pal.crosshairBg,
+          borderColor: pal.crosshairBorder,
+          borderSize: 1,
+          paddingLeft: 6,
+          paddingRight: 6,
           paddingTop: 3,
           paddingBottom: 3,
-          borderRadius: 2,
+          borderRadius: 4,
         },
       },
       vertical: {
         show: true,
-        line: { show: true, style: 'dashed', dashedValue: [4, 3], size: 1, color: crossLineColor },
+        line: { show: true, style: 'dashed', dashedValue: [3, 3], size: 1, color: pal.crosshairLine },
         text: {
           show: true,
-          color: '#f8fafc',
-          size: 11,
-          backgroundColor: crossBg,
-          paddingLeft: 5,
-          paddingRight: 5,
+          color: pal.crosshairText,
+          size: 10.5,
+          family: pal.monoFamily,
+          backgroundColor: pal.crosshairBg,
+          borderColor: pal.crosshairBorder,
+          borderSize: 1,
+          paddingLeft: 6,
+          paddingRight: 6,
           paddingTop: 3,
           paddingBottom: 3,
-          borderRadius: 2,
+          borderRadius: 4,
         },
       },
     },
     overlay: {
-      line: { color: '#2962ff', size: 1.5, style: 'solid' },
+      line: { color: pal.accent, size: 1.5, style: 'solid' },
       point: {
-        color: '#2962ff',
-        borderColor: '#ffffff',
+        color: pal.accent,
+        borderColor: pal.textOnSolid,
         borderSize: 1.5,
         radius: 4,
-        activeColor: '#f59e0b',
-        activeBorderColor: '#ffffff',
+        activeColor: pal.warn,
+        activeBorderColor: pal.textOnSolid,
         activeBorderSize: 1.5,
         activeRadius: 5,
       },
       rect: {
-        color: 'rgba(41, 98, 255, 0.15)',
-        borderColor: '#2962ff',
+        color: pal.accentSoft,
+        borderColor: pal.accent,
         borderSize: 1,
       },
       text: {
-        color: '#ffffff',
-        backgroundColor: '#2962ff',
+        color: pal.textOnSolid,
+        backgroundColor: pal.accent,
         size: 11,
+        family: pal.fontFamily,
       },
     },
   };

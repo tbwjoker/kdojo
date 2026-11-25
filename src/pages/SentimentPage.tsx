@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
+import { Activity, AlertCircle, Flame, Play, Search } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type { LadderStock, MetaInfo, SentimentDay, ThemeMode } from '../api/types';
 import { SentimentCurveChart } from '../components/SentimentCurveChart';
+import { EmptyState, SkeletonRows, TopProgressBar } from '../components/UiPrimitives';
 import {
   formatAmount,
   formatMarketAmountYi,
@@ -101,25 +103,28 @@ export function SentimentPage({
 
   return (
     <div class="full-page">
-      <div class="page-toolbar">
-        <strong style={{ color: 'var(--text-bright)', fontSize: '13px', marginRight: '6px' }}>
-          A 股市场情绪周期
-        </strong>
+      <TopProgressBar active={loading || ladderLoading} />
 
-        <div style={{ display: 'inline-flex', gap: '4px' }}>
+      <div class="page-toolbar">
+        <span class="page-title">
+          <Activity size={15} strokeWidth={1.8} class="text-up" />
+          A 股市场情绪周期
+        </span>
+
+        <div class="seg-group" role="group" aria-label="区间预设">
           {(
             [
-              ['20', '近20日'],
-              ['60', '近60日'],
-              ['120', '近120日'],
+              ['20', '20日'],
+              ['60', '60日'],
+              ['120', '120日'],
               ['250', '近1年'],
-              ['all', '全部历史'],
+              ['all', '全部'],
             ] as const
           ).map(([k, lbl]) => (
             <button
               key={k}
               type="button"
-              class={`btn btn-sm ${preset === k ? 'btn-active' : ''}`}
+              class={`seg-btn num ${preset === k ? 'active' : ''}`}
               onClick={() => applyPreset(k)}
             >
               {lbl}
@@ -129,7 +134,7 @@ export function SentimentPage({
 
         <div class="tb-divider" />
 
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
           <input
             type="date"
             class="input input-sm"
@@ -149,18 +154,31 @@ export function SentimentPage({
             disabled={loading}
             onClick={() => void loadSentiment(startDate, endDate, 'all')}
           >
+            <Search size={12} strokeWidth={2} />
             查询
           </button>
         </div>
 
         <span class="text-muted" style={{ fontSize: '11.5px', marginLeft: 'auto' }}>
-          滚轮缩放 · 拖拽平移 · 点击任意日查看涨停梯队并一键开分时回放
+          滚轮缩放 · 拖拽平移 · 点击任意日期查看涨停梯队并一键开分时回放
         </span>
       </div>
 
       {error && (
-        <div style={{ padding: '8px 12px', background: 'var(--up-soft)', color: 'var(--up-bright)' }}>
-          {error}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '8px 16px',
+            background: 'var(--up-soft)',
+            borderBottom: '1px solid var(--up-border)',
+            color: 'var(--up-text)',
+            fontSize: '12px',
+          }}
+        >
+          <AlertCircle size={14} strokeWidth={1.8} />
+          <span>{error}</span>
         </div>
       )}
 
@@ -171,7 +189,7 @@ export function SentimentPage({
             <>
               <SentimentCurveChart
                 title="涨停家数 vs 跌停家数"
-                subtitle="红柱：涨停家数 · 绿线：跌停家数"
+                subtitle="红柱涨停 · 绿线跌停"
                 data={series}
                 kind="limits"
                 theme={theme}
@@ -184,7 +202,7 @@ export function SentimentPage({
               />
               <SentimentCurveChart
                 title="炸板率 & 连板高度"
-                subtitle="橙线(右轴)：炸板率% · 紫柱(左轴)：最高连板数"
+                subtitle="琥珀线炸板率(右轴) · 紫柱最高连板(左轴)"
                 data={series}
                 kind="broken_board"
                 theme={theme}
@@ -197,7 +215,7 @@ export function SentimentPage({
               />
               <SentimentCurveChart
                 title="昨日涨停 / 连板今日溢价"
-                subtitle="红绿柱：昨日涨停今日均涨幅% · 蓝线：昨日连板今日均涨幅%"
+                subtitle="红绿柱昨涨停均涨幅 · 蓝线昨连板均涨幅"
                 data={series}
                 kind="yday_ret"
                 theme={theme}
@@ -209,26 +227,43 @@ export function SentimentPage({
                 onChangeViewRange={setViewRange}
               />
             </>
+          ) : loading ? (
+            <>
+              {[0, 1, 2].map((i) => (
+                <div key={i} class="curve-card" style={{ padding: '14px' }}>
+                  <div class="kd-skeleton" style={{ width: '180px', height: '14px', marginBottom: '12px' }} />
+                  <div class="kd-skeleton" style={{ width: '100%', height: '176px' }} />
+                </div>
+              ))}
+            </>
           ) : (
-            <div class="empty-state" style={{ padding: '80px 0' }}>
-              {loading ? '正在加载多年情绪周期曲线...' : '所选区间暂无情绪数据'}
-            </div>
+            <EmptyState
+              icon={<Activity size={20} strokeWidth={1.6} />}
+              title="所选区间暂无市场情绪数据"
+              description="请调整查询起止日期，或恢复完整历史区间"
+              actionLabel={meta ? '加载全部历史' : undefined}
+              onAction={
+                meta
+                  ? () => {
+                      setStartDate(meta.dailyRange[0]);
+                      setEndDate(meta.dailyRange[1]);
+                      void loadSentiment(meta.dailyRange[0], meta.dailyRange[1], '120');
+                    }
+                  : undefined
+              }
+            />
           )}
         </div>
 
         {/* Right: Selected Day Summary + Ladder + 1-click Minute Replay */}
         <aside class="sentiment-right">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div class="panel-section-head">
             <div>
-              <div style={{ fontWeight: 700, fontSize: '13.5px', color: 'var(--text-bright)' }}>
-                当日连板梯队
-              </div>
-              <div class="text-muted" style={{ fontSize: '11px' }}>
-                点击「分时回放」直接切入该股当日盘口
-              </div>
+              <div class="panel-section-title">当日连板梯队</div>
+              <div class="panel-section-sub">点击个股看日 K，点击右侧按钮开当日分时回放</div>
             </div>
             <select
-              class="tb-select"
+              class="tb-select tb-select-sm mono"
               value={selectedDate}
               onChange={(e) => void loadLadder((e.target as HTMLSelectElement).value)}
             >
@@ -242,7 +277,7 @@ export function SentimentPage({
 
           {selectedDay && (
             <>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
                 <div class="kv-card">
                   <div class="kv-label">涨停 / 跌停</div>
                   <div class="kv-value" style={{ fontSize: '13px' }}>
@@ -258,8 +293,8 @@ export function SentimentPage({
                 </div>
                 <div class="kv-card">
                   <div class="kv-label">高度 / 成交</div>
-                  <div class="kv-value" style={{ fontSize: '12.5px' }}>
-                    <span class="text-purple">{selectedDay.maxBoard}板</span>{' '}
+                  <div class="kv-value" style={{ fontSize: '12px' }}>
+                    <span class="text-board">{selectedDay.maxBoard}板</span>{' '}
                     <span class="text-muted" style={{ fontSize: '10.5px' }}>
                       {formatMarketAmountYi(selectedDay.totalAmount)}
                     </span>
@@ -268,7 +303,7 @@ export function SentimentPage({
               </div>
 
               {boardChips.length > 0 && (
-                <div class="chips-wrap">
+                <div class="chips-wrap num">
                   {boardChips.map(([b, cnt]) => (
                     <span key={b} class={`ladder-chip ${b >= 3 ? 'hot' : ''}`}>
                       {b === 1 ? '首板' : `${b}板`} <b>{cnt}</b>
@@ -279,18 +314,18 @@ export function SentimentPage({
             </>
           )}
 
-          <div style={{ display: 'flex', gap: '4px' }}>
+          <div class="seg-group" style={{ width: '100%' }}>
             {(
               [
-                ['all', `全部 (${ladder.length})`],
-                ['limitup', `涨停 (${ladder.filter((x) => x.isLimitUp).length})`],
-                ['broken', `炸板 (${ladder.filter((x) => x.broken).length})`],
+                ['all', `全部 ${ladder.length}`],
+                ['limitup', `涨停 ${ladder.filter((x) => x.isLimitUp).length}`],
+                ['broken', `炸板 ${ladder.filter((x) => x.broken).length}`],
               ] as const
             ).map(([k, lbl]) => (
               <button
                 key={k}
                 type="button"
-                class={`btn btn-sm ${ladderFilter === k ? 'btn-active' : ''}`}
+                class={`seg-btn num ${ladderFilter === k ? 'active' : ''}`}
                 style={{ flex: 1 }}
                 onClick={() => setLadderFilter(k)}
               >
@@ -300,19 +335,26 @@ export function SentimentPage({
           </div>
 
           <div style={{ flex: 1, overflowY: 'auto' }}>
-            {ladderLoading ? (
-              <div class="empty-state">加载梯队...</div>
+            {ladderLoading && ladder.length === 0 ? (
+              <SkeletonRows rows={9} />
             ) : filteredLadder.length === 0 ? (
-              <div class="empty-state">当日无符合筛选条件的个股</div>
+              <EmptyState
+                compact
+                icon={<Flame size={18} strokeWidth={1.6} />}
+                title="当日无符合条件的个股"
+                description="可切换上方筛选维度查看当日完整梯队"
+                actionLabel={ladderFilter !== 'all' ? '显示全部' : undefined}
+                onAction={ladderFilter !== 'all' ? () => setLadderFilter('all') : undefined}
+              />
             ) : (
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>股票</th>
                     <th>梯队</th>
-                    <th>涨幅</th>
-                    <th>成交/换手</th>
-                    <th>操作</th>
+                    <th class="td-right">涨幅</th>
+                    <th class="td-right">成交/换手</th>
+                    <th class="td-right">回放</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -333,16 +375,16 @@ export function SentimentPage({
                           <span class="badge badge-up">首板</span>
                         )}
                       </td>
-                      <td class={pctColorClass(s.pctChg)} style={{ fontWeight: 600 }}>
+                      <td class={`td-right ${pctColorClass(s.pctChg)}`} style={{ fontWeight: 600 }}>
                         {formatPct(s.pctChg)}
                       </td>
-                      <td>
+                      <td class="td-right">
                         <div>{formatAmount(s.amount)}</div>
                         <div class="text-muted" style={{ fontSize: '10px' }}>
                           换 {s.turnover.toFixed(1)}%
                         </div>
                       </td>
-                      <td>
+                      <td class="td-right">
                         <button
                           type="button"
                           class="btn btn-sm btn-primary"
@@ -351,7 +393,8 @@ export function SentimentPage({
                             onOpenMinuteReplay(s.code, s.name, selectedDate);
                           }}
                         >
-                          分时回放
+                          <Play size={10} strokeWidth={2.2} fill="currentColor" />
+                          分时
                         </button>
                       </td>
                     </tr>

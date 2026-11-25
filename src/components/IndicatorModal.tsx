@@ -1,10 +1,12 @@
 import { useState } from 'preact/hooks';
+import { Check, Flame, SlidersHorizontal, X } from 'lucide-preact';
 import type { ActiveIndicator, ChartPaneConfig } from '../state/types';
 import {
   MAIN_INDICATOR_CATALOG,
   SUB_INDICATOR_CATALOG,
   type IndicatorMeta,
 } from '../utils/chartSetup';
+import { ToggleSwitch } from './UiPrimitives';
 
 interface IndicatorModalProps {
   open: boolean;
@@ -74,27 +76,22 @@ export function IndicatorModal({
       <div class="kv-label" style={{ marginBottom: '6px', fontSize: '11.5px', fontWeight: 600 }}>
         {title}
       </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
         {catalog.map((meta) => {
           const active = activeList.find((a) => a.name === meta.name);
           const editId = `${meta.isMain ? 'm' : 's'}:${meta.name}`;
           const isEditing = editingKey === editId;
           return (
-            <div
-              key={meta.name}
-              style={{
-                background: active ? 'var(--bg-active)' : 'var(--bg-canvas)',
-                border: `1px solid ${active ? 'rgba(41,98,255,0.45)' : 'var(--border)'}`,
-                borderRadius: '5px',
-                padding: '6px 10px',
-              }}
-            >
+            <div key={meta.name} class={`ind-item ${active ? 'active' : ''}`}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
+                <div
+                  style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', flex: 1 }}
+                  onClick={() => toggleIndicator(meta)}
+                >
+                  <ToggleSwitch
                     checked={Boolean(active)}
                     onChange={() => toggleIndicator(meta)}
+                    ariaLabel={meta.label}
                   />
                   <span style={{ fontWeight: 600, color: 'var(--text-bright)' }}>{meta.label}</span>
                   {active && (
@@ -102,7 +99,7 @@ export function IndicatorModal({
                       ({active.calcParams.join(', ')})
                     </span>
                   )}
-                </label>
+                </div>
 
                 {active && !isEditing && (
                   <button
@@ -120,7 +117,7 @@ export function IndicatorModal({
                   style={{
                     marginTop: '8px',
                     paddingTop: '8px',
-                    borderTop: '1px dashed var(--border)',
+                    borderTop: '1px solid var(--border-subtle)',
                     display: 'flex',
                     alignItems: 'center',
                     flexWrap: 'wrap',
@@ -128,11 +125,14 @@ export function IndicatorModal({
                   }}
                 >
                   {meta.paramLabels.map((lbl, idx) => (
-                    <label key={lbl} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}>
+                    <label
+                      key={lbl}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                    >
                       <span class="text-muted">{lbl}</span>
                       <input
                         type="number"
-                        class="input input-sm"
+                        class="input input-sm num"
                         style={{ width: '58px' }}
                         min={1}
                         max={500}
@@ -150,6 +150,7 @@ export function IndicatorModal({
                     class="btn btn-sm btn-primary"
                     onClick={() => saveEditParams(meta)}
                   >
+                    <Check size={12} strokeWidth={2.2} />
                     应用
                   </button>
                   <button
@@ -172,38 +173,40 @@ export function IndicatorModal({
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal-box" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <h3>技术指标管理（{pane.name}）</h3>
-          <button type="button" class="btn btn-sm" onClick={onClose}>
-            ✕
+          <h3>
+            <SlidersHorizontal size={15} strokeWidth={1.8} class="text-accent" />
+            技术指标管理
+            <span class="text-muted" style={{ fontWeight: 500, fontSize: '12px' }}>
+              {pane.name}
+            </span>
+          </h3>
+          <button type="button" class="btn btn-sm btn-ghost btn-icon-sm" onClick={onClose} aria-label="关闭">
+            <X size={15} strokeWidth={1.8} />
           </button>
         </div>
 
         <div class="modal-body">
           {/* Limit-up K-line marker toggle */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '8px 10px',
-              borderRadius: '5px',
-              background: 'var(--bg-canvas)',
-              border: '1px solid var(--border)',
-            }}
-          >
-            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={pane.showLimitUpMark}
-                onChange={(e) =>
-                  onUpdatePane({ showLimitUpMark: (e.target as HTMLInputElement).checked })
-                }
-              />
-              <span style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
-                涨停 / 连板 K 线标记
-              </span>
-              <span class="badge badge-up">A股特色</span>
-            </label>
+          <div class={`ind-item ${pane.showLimitUpMark ? 'active' : ''}`}>
+            <div
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }}
+              onClick={() => onUpdatePane({ showLimitUpMark: !pane.showLimitUpMark })}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <ToggleSwitch
+                  checked={pane.showLimitUpMark}
+                  onChange={(v) => onUpdatePane({ showLimitUpMark: v })}
+                  ariaLabel="涨停连板标记"
+                />
+                <span style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
+                  涨停 / 连板 K 线标记
+                </span>
+                <span class="badge badge-up">
+                  <Flame size={10} strokeWidth={2} />
+                  A股特色
+                </span>
+              </div>
+            </div>
           </div>
 
           {renderSection('主图叠加指标', MAIN_INDICATOR_CATALOG, pane.mainIndicators)}

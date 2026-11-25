@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
+import { Check, FileText, Trash2, X } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type { JournalEntry, JournalOutcome } from '../api/types';
 import {
@@ -10,6 +11,7 @@ import {
   formatRatePct,
   pctColorClass,
 } from '../utils/format';
+import { TopProgressBar } from './UiPrimitives';
 
 interface JournalDetailModalProps {
   entry: JournalEntry | null;
@@ -49,17 +51,23 @@ export function JournalDetailModal({
   return (
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal-box" onClick={(e) => e.stopPropagation()}>
+        <TopProgressBar active={loading} />
+
         <div class="modal-header">
           <div>
             <h3>
-              判断记录 #{entry.id} · {entry.name ?? entry.code}（{entry.code}）
+              <FileText size={15} strokeWidth={1.8} class="text-accent" />
+              判断记录 #{entry.id} · {entry.name ?? entry.code}
+              <span class="mono text-muted" style={{ fontSize: '12px', fontWeight: 500 }}>
+                {entry.code}
+              </span>
             </h3>
-            <div class="text-muted" style={{ fontSize: '11.5px', marginTop: '2px' }}>
+            <div class="text-muted num" style={{ fontSize: '11.5px', marginTop: '2px' }}>
               {MODE_LABELS[entry.mode]} · {entry.stepDate} {entry.stepTime ?? ''}
             </div>
           </div>
-          <button type="button" class="btn btn-sm" onClick={onClose}>
-            ✕
+          <button type="button" class="btn btn-sm btn-ghost btn-icon-sm" onClick={onClose} aria-label="关闭">
+            <X size={15} strokeWidth={1.8} />
           </button>
         </div>
 
@@ -71,18 +79,24 @@ export function JournalDetailModal({
                 <span class={`badge ${actionBadgeClass(entry.action)}`}>
                   {ACTION_LABELS[entry.action]}
                 </span>
-                <b>{entry.confidence} / 5</b>
+                <b class="num text-bright">{entry.confidence} / 5</b>
               </div>
             </div>
             <div class="kv-card">
               <div class="kv-label">评估结果</div>
               <div style={{ marginTop: '4px' }}>
-                {loading ? (
-                  <span class="text-muted">加载中...</span>
+                {loading && !outcome ? (
+                  <div class="kd-skeleton" style={{ width: '76px', height: '18px' }} />
                 ) : outcome?.correct === true ? (
-                  <span class="badge badge-up">判断正确 ✓</span>
+                  <span class="badge badge-up">
+                    <Check size={10} strokeWidth={2.4} />
+                    判断正确
+                  </span>
                 ) : outcome?.correct === false ? (
-                  <span class="badge badge-down">判断错误 ✗</span>
+                  <span class="badge badge-down">
+                    <X size={10} strokeWidth={2.4} />
+                    判断错误
+                  </span>
                 ) : (
                   <span class="badge badge-muted">暂不可评估</span>
                 )}
@@ -94,7 +108,7 @@ export function JournalDetailModal({
             </div>
             <div class="kv-card">
               <div class="kv-label">次交易日</div>
-              <div class="kv-value">{outcome?.nextDate ?? '--'}</div>
+              <div class="kv-value mono" style={{ fontSize: '12.5px' }}>{outcome?.nextDate ?? '--'}</div>
             </div>
             <div class="kv-card">
               <div class="kv-label">次日开盘 / 收益</div>
@@ -112,7 +126,7 @@ export function JournalDetailModal({
 
           <div class="kv-card">
             <div class="kv-label">判断备注</div>
-            <div style={{ marginTop: '4px', color: 'var(--text-primary)' }}>
+            <div style={{ marginTop: '4px', color: 'var(--text-primary)', lineHeight: 1.5 }}>
               {entry.note || '（无备注）'}
             </div>
           </div>
@@ -120,22 +134,25 @@ export function JournalDetailModal({
           {entry.sentimentSnapshot && (
             <div class="kv-card">
               <div class="kv-label">
-                当时市场情绪快照（{entry.sentimentSnapshot.date}）
+                当时市场情绪快照（<span class="mono">{entry.sentimentSnapshot.date}</span>）
               </div>
-              <div style={{ marginTop: '5px', display: 'flex', flexWrap: 'wrap', gap: '10px', fontSize: '12px' }}>
-                <span>
+              <div
+                class="num"
+                style={{ marginTop: '6px', display: 'flex', flexWrap: 'wrap', gap: '12px', fontSize: '12px' }}
+              >
+                <span class="text-secondary">
                   涨停 <b class="text-up">{entry.sentimentSnapshot.nLimitUp}</b>
                 </span>
-                <span>
+                <span class="text-secondary">
                   跌停 <b class="text-down">{entry.sentimentSnapshot.nLimitDown}</b>
                 </span>
-                <span>
+                <span class="text-secondary">
                   炸板率 <b class="text-warn">{formatRatePct(entry.sentimentSnapshot.brokenRate)}</b>
                 </span>
-                <span>
-                  高度 <b class="text-purple">{entry.sentimentSnapshot.maxBoard}板</b>
+                <span class="text-secondary">
+                  高度 <b class="text-board">{entry.sentimentSnapshot.maxBoard}板</b>
                 </span>
-                <span>
+                <span class="text-secondary">
                   昨涨停{' '}
                   <b class={pctColorClass(entry.sentimentSnapshot.ydayLimitupRet)}>
                     {formatPct(entry.sentimentSnapshot.ydayLimitupRet)}
@@ -149,13 +166,14 @@ export function JournalDetailModal({
         <div class="modal-footer">
           <button
             type="button"
-            class="btn"
-            style={{ color: 'var(--up-bright)', marginRight: 'auto' }}
+            class="btn btn-danger-subtle"
+            style={{ marginRight: 'auto' }}
             onClick={() => {
               onDelete(entry.id);
               onClose();
             }}
           >
+            <Trash2 size={13} strokeWidth={1.8} />
             删除记录
           </button>
           <button type="button" class="btn btn-primary" onClick={onClose}>

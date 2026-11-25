@@ -1,4 +1,19 @@
 import { useState } from 'preact/hooks';
+import {
+  Check,
+  Columns2,
+  Eye,
+  EyeOff,
+  LogOut,
+  Pause,
+  Play,
+  Radio,
+  Rewind,
+  RotateCcw,
+  Scissors,
+  StepForward,
+  X,
+} from 'lucide-preact';
 import type { ChartPeriod, JournalAction } from '../api/types';
 import type { BlindSession, ReplaySession } from '../state/types';
 import {
@@ -10,6 +25,7 @@ import {
   pctColorClass,
 } from '../utils/format';
 import { getAccountSummary } from '../utils/simAccount';
+import { tip } from './Tooltip';
 
 const REPLAY_SPEEDS = [0.5, 1, 2, 5, 10] as const;
 
@@ -76,8 +92,11 @@ export function ReplayBar({
     return (
       <div class="replay-bar replay-theme">
         <div class="replay-row">
-          <span class="replay-badge replay">K线回放 · 选择起点</span>
-          <span class="text-muted">在上方图表中直接点击某根 K 线，或输入起始日期：</span>
+          <span class="replay-badge replay">
+            <Scissors size={12} strokeWidth={1.9} />
+            选择回放起点
+          </span>
+          <span class="text-secondary">在图表中点击任意 K 线，或指定起始日期：</span>
           <input
             type="date"
             class="input input-sm"
@@ -89,11 +108,13 @@ export function ReplayBar({
             class="btn btn-sm btn-primary"
             onClick={() => onStartReplayAtDate(pickDate || defaultDate)}
           >
-            从该日开始回放
+            <Play size={11} strokeWidth={2.2} fill="currentColor" />
+            开始回放
           </button>
           <div style={{ marginLeft: 'auto' }}>
             <button type="button" class="btn btn-sm" onClick={onReplayExit}>
-              退出回放
+              <LogOut size={12} strokeWidth={1.8} />
+              退出
             </button>
           </div>
         </div>
@@ -110,12 +131,15 @@ export function ReplayBar({
       <div class="replay-bar replay-theme">
         {/* Row 1: Playback controls */}
         <div class="replay-row">
-          <span class="replay-badge replay">回放中</span>
-          <span class="badge badge-muted num">
+          <span class="replay-badge replay">
+            <Rewind size={12} strokeWidth={1.9} />
+            回放中
+          </span>
+          <span class="badge badge-muted mono">
             {replay.cursorTime ? `${replay.cursorDate} ${replay.cursorTime}` : replay.cursorDate}
           </span>
-          <span class="num" style={{ fontWeight: 600 }}>
-            现价 {formatPrice(replay.lastClose)}
+          <span class="num" style={{ fontWeight: 650, color: 'var(--text-bright)' }}>
+            {formatPrice(replay.lastClose)}
           </span>
 
           <div class="tb-divider" />
@@ -125,9 +149,15 @@ export function ReplayBar({
             class={`btn btn-sm ${replay.playing ? 'btn-warn' : 'btn-primary'}`}
             disabled={atEnd}
             onClick={onReplayTogglePlay}
-            title="播放 / 暂停 (Space)"
+            {...tip('播放 / 暂停', 'Space', 'top')}
           >
-            {replay.playing ? '⏸ 暂停' : '▶ 播放'} <span class="kbd">Space</span>
+            {replay.playing ? (
+              <Pause size={11} strokeWidth={2.2} fill="currentColor" />
+            ) : (
+              <Play size={11} strokeWidth={2.2} fill="currentColor" />
+            )}
+            <span>{replay.playing ? '暂停' : '播放'}</span>
+            <kbd class="kbd">Space</kbd>
           </button>
 
           <button
@@ -135,19 +165,20 @@ export function ReplayBar({
             class="btn btn-sm"
             disabled={atEnd}
             onClick={onReplayStep}
-            title="前进一根 K 线 (Shift+→)"
+            {...tip('前进一根 K 线', 'Shift+→', 'top')}
           >
-            ⏭ 下一根 <span class="kbd">Shift+→</span>
+            <StepForward size={12} strokeWidth={2} />
+            <span>下一根</span>
+            <kbd class="kbd">Shift+→</kbd>
           </button>
 
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-            <span class="text-muted" style={{ fontSize: '11px' }}>速度</span>
+          <div class="seg-group" role="group" aria-label="回放速度">
             {REPLAY_SPEEDS.map((sp) => (
               <button
                 key={sp}
                 type="button"
-                class={`btn btn-sm ${replay.speed === sp ? 'btn-active' : ''}`}
-                style={{ padding: '0 6px' }}
+                class={`seg-btn num ${replay.speed === sp ? 'active' : ''}`}
+                style={{ height: '20px', padding: '0 6px', fontSize: '11px' }}
                 onClick={() => onReplaySpeed(sp)}
               >
                 {sp}x
@@ -155,50 +186,49 @@ export function ReplayBar({
             ))}
           </div>
 
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-            <span class="text-muted" style={{ fontSize: '11px' }}>回放周期</span>
-            <select
-              class="tb-select"
-              style={{ height: '24px' }}
-              value={replay.period}
-              onChange={(e) =>
-                onReplayChangePeriod((e.target as HTMLSelectElement).value as ChartPeriod)
-              }
-            >
-              {PERIOD_ITEMS.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <select
+            class="tb-select tb-select-sm"
+            aria-label="回放周期"
+            value={replay.period}
+            onChange={(e) =>
+              onReplayChangePeriod((e.target as HTMLSelectElement).value as ChartPeriod)
+            }
+            {...tip('切换回放周期', undefined, 'top')}
+          >
+            {PERIOD_ITEMS.map((p) => (
+              <option key={p.key} value={p.key}>
+                {p.label}
+              </option>
+            ))}
+          </select>
 
           <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: '6px' }}>
             <button type="button" class="btn btn-sm" onClick={onReplayJumpRealtime}>
+              <Radio size={12} strokeWidth={1.8} />
               跳回实时
             </button>
             <button type="button" class="btn btn-sm" onClick={onReplayExit}>
-              退出回放
+              <LogOut size={12} strokeWidth={1.8} />
+              退出
             </button>
           </div>
         </div>
 
         {/* Row 2: A-share T+1 Simulated Position & Order Controls */}
         <div class="replay-row">
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
             <select
-              class="tb-select"
-              style={{ height: '24px' }}
+              class="tb-select tb-select-sm num"
               value={replay.account.lotSize}
               onChange={(e) =>
                 onReplayChangeLotSize(Number((e.target as HTMLSelectElement).value))
               }
-              title="委托股数（A 股整手 100 股整数倍）"
+              {...tip('委托数量（A 股整手 100 股）', undefined, 'top')}
             >
-              <option value={100}>100股(1手)</option>
-              <option value={200}>200股(2手)</option>
-              <option value={500}>500股(5手)</option>
-              <option value={1000}>1000股(10手)</option>
+              <option value={100}>100股 (1手)</option>
+              <option value={200}>200股 (2手)</option>
+              <option value={500}>500股 (5手)</option>
+              <option value={1000}>1000股 (10手)</option>
             </select>
 
             <button
@@ -209,7 +239,7 @@ export function ReplayBar({
                 onReplayTrade('buy', replay.account.lotSize, note.trim(), confidence);
                 setNote('');
               }}
-              title="按下一根开盘价成交，并写入判断日志 (mode=free)"
+              {...tip('按次根开盘价成交买入并写入日志', undefined, 'top')}
             >
               买入（次根开盘）
             </button>
@@ -223,13 +253,15 @@ export function ReplayBar({
                 onReplayTrade('sell', qty, note.trim(), confidence);
                 setNote('');
               }}
-              title={
+              {...tip(
                 summary.sellableShares === 0
                   ? summary.lockedShares > 0
                     ? 'A 股 T+1 限制：当日买入次日方可卖出'
                     : '当前无持仓'
-                  : '按下一根开盘价卖出，并写入判断日志 (mode=free)'
-              }
+                  : '按次根开盘价卖出并写入日志',
+                undefined,
+                'top'
+              )}
             >
               卖出{summary.lockedShares > 0 && summary.sellableShares === 0 ? ' (T+1锁定)' : ''}
             </button>
@@ -238,14 +270,14 @@ export function ReplayBar({
           <input
             type="text"
             class="input input-sm"
-            style={{ width: '175px' }}
-            placeholder="买卖备注（写入日志）..."
+            style={{ width: '172px' }}
+            placeholder="买卖理由备注（入日志）..."
             value={note}
             onInput={(e) => setNote((e.target as HTMLInputElement).value)}
           />
 
           {replay.account.pendingOrder && (
-            <span class="badge badge-warn">
+            <span class="badge badge-warn num">
               待成交：{replay.account.pendingOrder.action === 'buy' ? '买入' : '卖出'}{' '}
               {replay.account.pendingOrder.shares}股 @ 次根开盘
             </span>
@@ -301,19 +333,20 @@ export function ReplayBar({
         {/* Row 1: Blind test status & playback */}
         <div class="replay-row">
           <span class="replay-badge blind">
+            <EyeOff size={12} strokeWidth={1.9} />
             {isDaily ? '日线盲测' : '分时盲测'}
           </span>
-          <span class="badge badge-muted num">
+          <span class="badge badge-muted mono">
             {blind.revealed
               ? `${blind.name} (${blind.code}) · ${blind.cursorDate}${
                   blind.cursorTime ? ` ${blind.cursorTime}` : ''
                 }`
               : isDaily
-              ? `光标 T+${blind.stepIdx} / ${blind.maxSteps}`
-              : `分时 ${blind.cursorTime ?? '09:30'} (${blind.stepIdx + 1}/${blind.timeline.length})`}
+              ? `T+${blind.stepIdx} / ${blind.maxSteps}`
+              : `${blind.cursorTime ?? '09:30'} (${blind.stepIdx + 1}/${blind.timeline.length})`}
           </span>
 
-          <span class="num" style={{ fontWeight: 600 }}>
+          <span class="num" style={{ fontWeight: 650, color: 'var(--text-bright)' }}>
             {formatPrice(blind.lastClose)}
           </span>
 
@@ -324,8 +357,15 @@ export function ReplayBar({
             class={`btn btn-sm ${blind.playing ? 'btn-warn' : 'btn-primary'}`}
             disabled={isFinished}
             onClick={onBlindTogglePlay}
+            {...tip('播放 / 暂停', 'Space', 'top')}
           >
-            {blind.playing ? '⏸ 暂停' : '▶ 播放'} <span class="kbd">Space</span>
+            {blind.playing ? (
+              <Pause size={11} strokeWidth={2.2} fill="currentColor" />
+            ) : (
+              <Play size={11} strokeWidth={2.2} fill="currentColor" />
+            )}
+            <span>{blind.playing ? '暂停' : '播放'}</span>
+            <kbd class="kbd">Space</kbd>
           </button>
 
           <button
@@ -333,18 +373,20 @@ export function ReplayBar({
             class="btn btn-sm"
             disabled={isFinished}
             onClick={onBlindStep}
-            title="前进一步 (Shift+→)"
+            {...tip('前进一根 K 线', 'Shift+→', 'top')}
           >
-            ⏭ 下一根 <span class="kbd">Shift+→</span>
+            <StepForward size={12} strokeWidth={2} />
+            <span>下一根</span>
+            <kbd class="kbd">Shift+→</kbd>
           </button>
 
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+          <div class="seg-group" role="group" aria-label="盲测速度">
             {REPLAY_SPEEDS.map((sp) => (
               <button
                 key={sp}
                 type="button"
-                class={`btn btn-sm ${blind.speed === sp ? 'btn-active' : ''}`}
-                style={{ padding: '0 6px' }}
+                class={`seg-btn num ${blind.speed === sp ? 'active' : ''}`}
+                style={{ height: '20px', padding: '0 6px', fontSize: '11px' }}
                 onClick={() => onBlindSpeed(sp)}
               >
                 {sp}x
@@ -357,15 +399,16 @@ export function ReplayBar({
               type="button"
               class={`btn btn-sm ${blind.showDailyContext ? 'btn-active' : ''}`}
               onClick={onBlindToggleDailyContext}
-              title="并排显示截至昨日的前60日日K线"
+              {...tip('并排显示截至昨日的前 60 日日 K 线参考', undefined, 'top')}
             >
-              前60日日K参考
+              <Columns2 size={12} strokeWidth={1.8} />
+              前60日K线
             </button>
           )}
 
           {lastRec && (
             <span style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-              <span class="text-muted">上步:</span>
+              <span class="text-muted">上步</span>
               <span
                 class={`badge ${
                   lastRec.action === 'skip' ? 'badge-muted' : actionBadgeClass(lastRec.action)
@@ -378,20 +421,31 @@ export function ReplayBar({
                   {formatPct(lastRec.nextCloseRet)}
                 </span>
               )}
-              {lastRec.correct === true && <span class="badge badge-up">✓ 对</span>}
-              {lastRec.correct === false && <span class="badge badge-down">✗ 错</span>}
+              {lastRec.correct === true && (
+                <span class="badge badge-up">
+                  <Check size={10} strokeWidth={2.4} />对
+                </span>
+              )}
+              {lastRec.correct === false && (
+                <span class="badge badge-down">
+                  <X size={10} strokeWidth={2.4} />错
+                </span>
+              )}
             </span>
           )}
 
           <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: '6px' }}>
             <button type="button" class="btn btn-sm btn-primary" onClick={onBlindReveal}>
+              <Eye size={12} strokeWidth={1.8} />
               {blind.revealed ? '查看总结' : '提前揭晓'}
             </button>
             <button type="button" class="btn btn-sm" onClick={onBlindRestart}>
+              <RotateCcw size={12} strokeWidth={1.8} />
               再开一局
             </button>
             <button type="button" class="btn btn-sm" onClick={onBlindExit}>
-              退出盲测
+              <LogOut size={12} strokeWidth={1.8} />
+              退出
             </button>
           </div>
         </div>
@@ -409,7 +463,7 @@ export function ReplayBar({
                     setNote('');
                   }}
                 >
-                  看多/买入 <span class="kbd">B</span>
+                  看多/买入 <kbd class="kbd">B</kbd>
                 </button>
                 <button
                   type="button"
@@ -419,7 +473,7 @@ export function ReplayBar({
                     setNote('');
                   }}
                 >
-                  持有 <span class="kbd">H</span>
+                  持有 <kbd class="kbd">H</kbd>
                 </button>
                 <button
                   type="button"
@@ -429,7 +483,7 @@ export function ReplayBar({
                     setNote('');
                   }}
                 >
-                  卖出 <span class="kbd">S</span>
+                  卖出 <kbd class="kbd">S</kbd>
                 </button>
                 <button
                   type="button"
@@ -439,7 +493,7 @@ export function ReplayBar({
                     setNote('');
                   }}
                 >
-                  观望 <span class="kbd">F</span>
+                  观望 <kbd class="kbd">F</kbd>
                 </button>
               </>
             ) : (
@@ -452,7 +506,7 @@ export function ReplayBar({
                     setNote('');
                   }}
                 >
-                  买入（次分钟开盘） <span class="kbd">B</span>
+                  买入（次分钟开盘） <kbd class="kbd">B</kbd>
                 </button>
                 <button
                   type="button"
@@ -462,20 +516,20 @@ export function ReplayBar({
                     setNote('');
                   }}
                 >
-                  放弃/观望 <span class="kbd">F</span>
+                  放弃/观望 <kbd class="kbd">F</kbd>
                 </button>
               </>
             )}
 
-            <div class="conf-strip" title="信心度 (1-5)">
-              <span class="text-muted" style={{ fontSize: '11px', marginRight: '2px' }}>
+            <div class="conf-strip" {...tip('判断信心度', '1-5', 'top')}>
+              <span class="text-muted" style={{ fontSize: '11px', marginRight: '3px' }}>
                 信心
               </span>
               {[1, 2, 3, 4, 5].map((lv) => (
                 <button
                   key={lv}
                   type="button"
-                  class={`conf-dot ${confidence === lv ? 'active' : ''}`}
+                  class={`conf-dot num ${confidence === lv ? 'active' : ''}`}
                   onClick={() => setConfidence(lv)}
                 >
                   {lv}
@@ -486,7 +540,7 @@ export function ReplayBar({
             <input
               type="text"
               class="input input-sm"
-              style={{ flex: 1, minWidth: '150px', maxWidth: '300px' }}
+              style={{ flex: 1, minWidth: '140px', maxWidth: '280px' }}
               placeholder="输入判断依据备注..."
               value={note}
               onInput={(e) => setNote((e.target as HTMLInputElement).value)}

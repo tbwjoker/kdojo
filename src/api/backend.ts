@@ -51,7 +51,7 @@ export const backend = {
     const selected = await openDialog({
       directory: true,
       multiple: false,
-      title: '选择复盘数据目录 (store)',
+      title: '选择本地行情数据目录 (store)',
     });
     if (typeof selected === 'string') return selected;
     return null;

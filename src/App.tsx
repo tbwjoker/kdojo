@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { CandleType } from 'klinecharts';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-preact';
+import logoSvg from './assets/logo.svg';
 import { backend } from './api/backend';
 import type {
   AdjustMode,
@@ -26,6 +28,7 @@ import { ReplayBar } from './components/ReplayBar';
 import { RightPanel } from './components/RightPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
+import { TooltipHost } from './components/Tooltip';
 import { TopToolbar } from './components/TopToolbar';
 import { SentimentPage } from './pages/SentimentPage';
 import { StatsPage } from './pages/StatsPage';
@@ -1275,8 +1278,9 @@ export default function App() {
   // ========== Render Booting / First-Run Wizard ==========
   if (booting) {
     return (
-      <div class="wizard-screen">
-        <div class="text-muted">正在启动 KDojo...</div>
+      <div class="boot-splash">
+        <img src={logoSvg} alt="KDojo" width={40} height={40} />
+        <div class="boot-bar" aria-hidden="true" />
       </div>
     );
   }
@@ -1527,6 +1531,7 @@ export default function App() {
                   }
                 }}
                 onJumpSymbol={(code, name) => handleSwitchSymbol(code, name)}
+                onStartBlindTest={() => setBlindLaunchOpen(true)}
                 onCollapse={() => setBottomOpen(false)}
                 onStartResize={handleStartBottomResize}
               />
@@ -1588,6 +1593,7 @@ export default function App() {
             }
           }}
           onOpenStockChart={(code, name) => handleSwitchSymbol(code, name)}
+          onStartBlindTest={() => setBlindLaunchOpen(true)}
         />
       )}
 
@@ -1672,10 +1678,17 @@ export default function App() {
       <div class="toast-stack">
         {toasts.map((t) => (
           <div key={t.id} class={`toast-item ${t.type}`}>
-            {t.text}
+            {t.type === 'success' && <CheckCircle2 size={14} strokeWidth={2} class="toast-ic" />}
+            {t.type === 'error' && <AlertCircle size={14} strokeWidth={2} class="toast-ic" />}
+            {t.type === 'warn' && <AlertTriangle size={14} strokeWidth={2} class="toast-ic" />}
+            {t.type === 'info' && <Info size={14} strokeWidth={2} class="toast-ic" />}
+            <span>{t.text}</span>
           </div>
         ))}
       </div>
+
+      {/* Global Tooltip Portal */}
+      <TooltipHost />
     </div>
   );
 }

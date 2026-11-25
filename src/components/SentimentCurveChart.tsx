@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { SentimentDay, ThemeMode } from '../api/types';
+import { getChartPalette } from '../utils/chartTokens';
 import {
   formatMarketAmountYi,
   formatPct,
@@ -37,7 +38,7 @@ export function SentimentCurveChart({
   onHoverIdx,
   onSelectDate,
   onChangeViewRange,
-  height = 198,
+  height = 196,
 }: SentimentCurveChartProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -63,16 +64,16 @@ export function SentimentCurveChart({
     return () => ro.disconnect();
   }, []);
 
-  const padLeft = kind === 'broken_board' ? 40 : 12;
-  const padRight = 50;
+  const padLeft = kind === 'broken_board' ? 42 : 12;
+  const padRight = 54;
   const padTop = 12;
-  const padBottom = 22;
+  const padBottom = 24;
 
   const visibleStart = Math.max(0, Math.min(viewRange.start, Math.max(0, data.length - 1)));
   const visibleEnd = Math.max(visibleStart + 1, Math.min(viewRange.end, data.length));
   const slice = data.slice(visibleStart, visibleEnd);
 
-  // Render high-DPI Canvas
+  // Render high-DPI Canvas using unified design-token palette
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -82,16 +83,12 @@ export function SentimentCurveChart({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const pal = getChartPalette(theme, 'red');
+
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const dark = theme === 'dark';
-    const bg = dark ? '#131722' : '#ffffff';
-    const grid = dark ? 'rgba(42, 46, 57, 0.7)' : 'rgba(224, 227, 235, 0.9)';
-    const textCol = dark ? '#8a919e' : '#5d6575';
-    const crossCol = dark ? 'rgba(148, 163, 184, 0.5)' : 'rgba(71, 85, 105, 0.5)';
-
-    ctx.fillStyle = bg;
+    ctx.fillStyle = pal.canvasBg;
     ctx.fillRect(0, 0, width, height);
 
     const plotW = Math.max(10, width - padLeft - padRight);
@@ -106,8 +103,8 @@ export function SentimentCurveChart({
     const stepX = plotW / Math.max(1, n);
     const xAt = (localIdx: number) => padLeft + (localIdx + 0.5) * stepX;
 
-    // Horizontal grid lines
-    ctx.strokeStyle = grid;
+    // Subtle horizontal grid lines
+    ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     for (let g = 0; g <= 4; g++) {
       const y = Math.round(padTop + (plotH * g) / 4) + 0.5;
@@ -117,7 +114,6 @@ export function SentimentCurveChart({
       ctx.stroke();
     }
 
-    // Series rendering by kind
     let rightMin = 0;
     let rightMax = 100;
     let leftMax = 10;
@@ -127,16 +123,14 @@ export function SentimentCurveChart({
       rightMin = 0;
       const yRight = (v: number) => padTop + (1 - (v - rightMin) / (rightMax - rightMin || 1)) * plotH;
 
-      // Red histogram: nLimitUp
-      const barW = Math.max(1.5, Math.min(10, stepX * 0.62));
-      ctx.fillStyle = 'rgba(239, 83, 80, 0.72)';
+      const barW = Math.max(1.5, Math.min(10, stepX * 0.6));
+      ctx.fillStyle = pal.upVolume;
       for (let i = 0; i < n; i++) {
         const y = yRight(slice[i].nLimitUp);
         ctx.fillRect(xAt(i) - barW / 2, y, barW, padTop + plotH - y);
       }
 
-      // Green line: nLimitDown
-      ctx.strokeStyle = '#26a69a';
+      ctx.strokeStyle = pal.down;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       for (let i = 0; i < n; i++) {
@@ -153,17 +147,15 @@ export function SentimentCurveChart({
       const yRight = (v: number) => padTop + (1 - (v - rightMin) / (rightMax - rightMin || 1)) * plotH;
       const yLeft = (v: number) => padTop + (1 - v / (leftMax || 1)) * plotH;
 
-      // Purple bars: maxBoard (left axis)
       const barW = Math.max(1.5, Math.min(10, stepX * 0.58));
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.45)';
+      ctx.fillStyle = pal.boardBar;
       for (let i = 0; i < n; i++) {
         const y = yLeft(slice[i].maxBoard);
         ctx.fillRect(xAt(i) - barW / 2, y, barW, padTop + plotH - y);
       }
 
-      // Orange line: brokenRate % (right axis)
-      ctx.strokeStyle = '#f59e0b';
-      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = pal.warn;
+      ctx.lineWidth = 1.75;
       ctx.beginPath();
       for (let i = 0; i < n; i++) {
         const x = xAt(i);
@@ -173,18 +165,16 @@ export function SentimentCurveChart({
       }
       ctx.stroke();
 
-      // Left axis ticks
-      ctx.fillStyle = '#a855f7';
-      ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillStyle = pal.board;
+      ctx.font = `10px ${pal.monoFamily}`;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
       for (let g = 0; g <= 4; g++) {
         const val = Math.round((leftMax * (4 - g)) / 4);
         const y = padTop + (plotH * g) / 4;
-        ctx.fillText(`${val}板`, padLeft - 5, y);
+        ctx.fillText(`${val}板`, padLeft - 6, y);
       }
     } else {
-      // yday_ret
       const allVals = slice.flatMap((d) => [d.ydayLimitupRet, d.ydayBoardRet]);
       const absMax = Math.max(3, ...allVals.map((v) => Math.abs(v))) * 1.15;
       rightMin = -absMax;
@@ -192,8 +182,7 @@ export function SentimentCurveChart({
       const yRight = (v: number) => padTop + (1 - (v - rightMin) / (rightMax - rightMin || 1)) * plotH;
       const zeroY = yRight(0);
 
-      // Zero reference line
-      ctx.strokeStyle = dark ? '#475569' : '#94a3b8';
+      ctx.strokeStyle = pal.zeroLine;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
       ctx.moveTo(padLeft, Math.round(zeroY) + 0.5);
@@ -201,17 +190,15 @@ export function SentimentCurveChart({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Histogram: ydayLimitupRet
-      const barW = Math.max(1.5, Math.min(10, stepX * 0.62));
+      const barW = Math.max(1.5, Math.min(10, stepX * 0.6));
       for (let i = 0; i < n; i++) {
         const v = slice[i].ydayLimitupRet;
         const y = yRight(v);
-        ctx.fillStyle = v >= 0 ? 'rgba(239, 83, 80, 0.74)' : 'rgba(38, 166, 154, 0.74)';
+        ctx.fillStyle = v >= 0 ? pal.upVolume : pal.downVolume;
         ctx.fillRect(xAt(i) - barW / 2, Math.min(y, zeroY), barW, Math.max(1, Math.abs(y - zeroY)));
       }
 
-      // Sky blue line: ydayBoardRet
-      ctx.strokeStyle = '#38bdf8';
+      ctx.strokeStyle = pal.secondarySeries;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       for (let i = 0; i < n; i++) {
@@ -223,9 +210,9 @@ export function SentimentCurveChart({
       ctx.stroke();
     }
 
-    // Right Y-axis tick labels
-    ctx.fillStyle = textCol;
-    ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
+    // Right Y-axis ticks
+    ctx.fillStyle = pal.axisText;
+    ctx.font = `10px ${pal.monoFamily}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     for (let g = 0; g <= 4; g++) {
@@ -237,25 +224,25 @@ export function SentimentCurveChart({
           : kind === 'broken_board'
           ? `${val.toFixed(0)}%`
           : `${val >= 0 ? '+' : ''}${val.toFixed(1)}%`;
-      ctx.fillText(txt, padLeft + plotW + 6, y);
+      ctx.fillText(txt, padLeft + plotW + 7, y);
     }
 
     // X-axis date ticks
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    const tickCount = Math.min(7, Math.max(2, Math.floor(plotW / 86)));
+    const tickCount = Math.min(7, Math.max(2, Math.floor(plotW / 88)));
     for (let t = 0; t < tickCount; t++) {
       const li = Math.min(n - 1, Math.round((t * (n - 1)) / Math.max(1, tickCount - 1)));
       const d = slice[li];
       if (!d) continue;
-      ctx.fillText(n > 180 ? d.date.slice(0, 7) : d.date.slice(5), xAt(li), padTop + plotH + 5);
+      ctx.fillText(n > 180 ? d.date.slice(0, 7) : d.date.slice(5), xAt(li), padTop + plotH + 6);
     }
 
-    // Selected date vertical highlight line
+    // Selected date highlight line
     const selLocal = slice.findIndex((d) => d.date === selectedDate);
     if (selLocal >= 0) {
       const sx = Math.round(xAt(selLocal)) + 0.5;
-      ctx.strokeStyle = 'rgba(41, 98, 255, 0.85)';
+      ctx.strokeStyle = pal.accent;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(sx, padTop);
@@ -266,7 +253,7 @@ export function SentimentCurveChart({
     // Synchronized crosshair
     if (hoveredIdx !== null && hoveredIdx >= visibleStart && hoveredIdx < visibleEnd) {
       const lx = Math.round(xAt(hoveredIdx - visibleStart)) + 0.5;
-      ctx.strokeStyle = crossCol;
+      ctx.strokeStyle = pal.crosshairLine;
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -347,44 +334,41 @@ export function SentimentCurveChart({
     null;
 
   return (
-    <div
-      style={{
-        background: 'var(--bg-panel)',
-        border: '1px solid var(--border)',
-        borderRadius: '6px',
-        overflow: 'hidden',
-      }}
-    >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '6px 10px',
-          borderBottom: '1px solid var(--border)',
-          gap: '8px',
-          flexWrap: 'wrap',
-        }}
-      >
+    <div class="curve-card">
+      <div class="curve-card-head">
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <strong style={{ color: 'var(--text-bright)', fontSize: '12.5px' }}>{title}</strong>
+          <strong style={{ color: 'var(--text-bright)', fontSize: '12.5px', fontWeight: 650 }}>
+            {title}
+          </strong>
           <span class="text-muted" style={{ fontSize: '11px' }}>{subtitle}</span>
         </div>
 
         {activeDay && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '11.5px' }} class="num">
-            <span class="badge badge-muted">{activeDay.date}</span>
+            <span class="badge badge-muted mono">{activeDay.date}</span>
             {kind === 'limits' && (
               <>
-                <span class="text-up">涨停 <b>{activeDay.nLimitUp}</b></span>
-                <span class="text-down">跌停 <b>{activeDay.nLimitDown}</b></span>
+                <span class="text-up">
+                  <span class="curve-legend-dot" style={{ background: 'var(--up)' }} />
+                  涨停 <b>{activeDay.nLimitUp}</b>
+                </span>
+                <span class="text-down">
+                  <span class="curve-legend-dot" style={{ background: 'var(--down)' }} />
+                  跌停 <b>{activeDay.nLimitDown}</b>
+                </span>
                 <span class="text-muted">两市 {formatMarketAmountYi(activeDay.totalAmount)}</span>
               </>
             )}
             {kind === 'broken_board' && (
               <>
-                <span class="text-warn">炸板率 <b>{formatRatePct(activeDay.brokenRate)}</b></span>
-                <span class="text-purple">最高连板 <b>{activeDay.maxBoard}板</b></span>
+                <span class="text-warn">
+                  <span class="curve-legend-dot" style={{ background: 'var(--warn)' }} />
+                  炸板率 <b>{formatRatePct(activeDay.brokenRate)}</b>
+                </span>
+                <span class="text-board">
+                  <span class="curve-legend-dot" style={{ background: 'var(--series-board)' }} />
+                  最高连板 <b>{activeDay.maxBoard}板</b>
+                </span>
               </>
             )}
             {kind === 'yday_ret' && (
@@ -392,7 +376,8 @@ export function SentimentCurveChart({
                 <span class={pctColorClass(activeDay.ydayLimitupRet)}>
                   昨涨停 <b>{formatPct(activeDay.ydayLimitupRet)}</b>
                 </span>
-                <span style={{ color: '#38bdf8' }}>
+                <span class="text-series-secondary">
+                  <span class="curve-legend-dot" style={{ background: 'var(--series-secondary)' }} />
                   昨连板 <b>{formatPct(activeDay.ydayBoardRet)}</b>
                 </span>
               </>

@@ -1,4 +1,16 @@
 import { useState } from 'preact/hooks';
+import {
+  Activity,
+  Award,
+  CandlestickChart,
+  Check,
+  ClipboardList,
+  EyeOff,
+  Loader2,
+  Play,
+  RotateCcw,
+  X,
+} from 'lucide-preact';
 import type { MetaInfo, QuizMode, QuizPool } from '../api/types';
 import type { BlindSession } from '../state/types';
 import {
@@ -9,6 +21,7 @@ import {
   pctColorClass,
 } from '../utils/format';
 import { getAccountSummary } from '../utils/simAccount';
+import { EmptyState } from './UiPrimitives';
 
 interface BlindLaunchModalProps {
   open: boolean;
@@ -45,50 +58,63 @@ export function BlindLaunchModal({
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal-box" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <h3>盲测盘感训练</h3>
-          <button type="button" class="btn btn-sm" onClick={onClose}>
-            ✕
+          <h3>
+            <EyeOff size={15} strokeWidth={1.8} class="text-accent" />
+            盲测盘感训练
+          </h3>
+          <button type="button" class="btn btn-sm btn-ghost btn-icon-sm" onClick={onClose} aria-label="关闭">
+            <X size={15} strokeWidth={1.8} />
           </button>
         </div>
 
         <div class="modal-body">
-          <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            系统将通过 <span class="mono">random_quiz</span> 随机抽取历史标的，严格隐藏代码、名称与真实日期（X 轴仅显示{' '}
-            <span class="mono">T-n</span>）。训练结束后揭晓答案并自动统计本局胜率与收益。
+          <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+            随机抽取历史行情切片，严格屏蔽代码、名称与真实日期（坐标轴以{' '}
+            <span class="mono text-primary">T-n</span> 标注），结束后揭晓标的并统计胜率与模拟收益。
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div>
-              <div class="kv-label" style={{ marginBottom: '5px' }}>
+              <div class="kv-label" style={{ marginBottom: '6px' }}>
                 训练模式
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
                 <button
                   type="button"
-                  class={`btn ${mode === 'daily' ? 'btn-active' : ''}`}
-                  style={{ height: '38px' }}
+                  class={`choice-card ${mode === 'daily' ? 'active' : ''}`}
                   onClick={() => setMode('daily')}
                 >
-                  日线盲测（波段/连板）
+                  <span class="choice-card-ic">
+                    <CandlestickChart size={15} strokeWidth={1.8} />
+                  </span>
+                  <div>
+                    <div class="choice-card-title">日线盲测</div>
+                    <div class="choice-card-desc">波段结构与连板接力判断</div>
+                  </div>
                 </button>
                 <button
                   type="button"
-                  class={`btn ${mode === 'minute' ? 'btn-active' : ''}`}
-                  style={{ height: '38px' }}
+                  class={`choice-card ${mode === 'minute' ? 'active' : ''}`}
                   onClick={() => setMode('minute')}
                 >
-                  分时盲测（盘口/打板低吸）
+                  <span class="choice-card-ic">
+                    <Activity size={15} strokeWidth={1.8} />
+                  </span>
+                  <div>
+                    <div class="choice-card-title">分时盲测</div>
+                    <div class="choice-card-desc">盘口承接、打板与低吸节奏</div>
+                  </div>
                 </button>
               </div>
               {mode === 'minute' && (
-                <div class="text-muted" style={{ fontSize: '11px', marginTop: '4px' }}>
-                  提示：分时盲测期间，右侧情绪面板严格只展示「昨日」市场情绪，绝不泄露当日收盘统计。
+                <div class="text-muted" style={{ fontSize: '11px', marginTop: '6px' }}>
+                  分时盲测期间，右侧情绪面板严格仅展示昨日市场情绪，避免泄露当日收盘结果。
                 </div>
               )}
             </div>
 
             <div>
-              <div class="kv-label" style={{ marginBottom: '5px' }}>
+              <div class="kv-label" style={{ marginBottom: '6px' }}>
                 出题标的池
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
@@ -108,7 +134,7 @@ export function BlindLaunchModal({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
               <div>
                 <div class="kv-label" style={{ marginBottom: '4px' }}>
-                  开始日期（可选，默认 {defaultRange?.[0] ?? '--'}）
+                  开始日期（默认 <span class="mono">{defaultRange?.[0] ?? '--'}</span>）
                 </div>
                 <input
                   type="date"
@@ -120,7 +146,7 @@ export function BlindLaunchModal({
               </div>
               <div>
                 <div class="kv-label" style={{ marginBottom: '4px' }}>
-                  结束日期（可选，默认 {defaultRange?.[1] ?? '--'}）
+                  结束日期（默认 <span class="mono">{defaultRange?.[1] ?? '--'}</span>）
                 </div>
                 <input
                   type="date"
@@ -134,15 +160,15 @@ export function BlindLaunchModal({
 
             {mode === 'daily' && (
               <div>
-                <div class="kv-label" style={{ marginBottom: '4px' }}>
+                <div class="kv-label" style={{ marginBottom: '6px' }}>
                   每局推进步数
                 </div>
-                <div style={{ display: 'flex', gap: '6px' }}>
+                <div class="seg-group">
                   {[10, 15, 20, 30].map((n) => (
                     <button
                       key={n}
                       type="button"
-                      class={`btn btn-sm ${maxSteps === n ? 'btn-active' : ''}`}
+                      class={`seg-btn num ${maxSteps === n ? 'active' : ''}`}
                       onClick={() => setMaxSteps(n)}
                     >
                       {n} 个交易日
@@ -172,7 +198,12 @@ export function BlindLaunchModal({
               })
             }
           >
-            {loading ? '正在出题...' : '开始盲测'}
+            {loading ? (
+              <Loader2 size={13} strokeWidth={2} class="kd-spin" />
+            ) : (
+              <Play size={12} strokeWidth={2.2} fill="currentColor" />
+            )}
+            <span>{loading ? '正在出题...' : '开始盲测'}</span>
           </button>
         </div>
       </div>
@@ -223,16 +254,20 @@ export function BlindRevealModal({
         <div class="modal-header">
           <div>
             <h3>
-              盲测揭晓：{blind.name}（{blind.code}）
+              <Award size={15} strokeWidth={1.8} class="text-warn" />
+              盲测揭晓：{blind.name}
+              <span class="mono text-muted" style={{ fontSize: '12px', fontWeight: 500 }}>
+                {blind.code}
+              </span>
             </h3>
-            <div class="text-muted" style={{ fontSize: '11.5px', marginTop: '2px' }}>
+            <div class="text-muted num" style={{ fontSize: '11.5px', marginTop: '2px' }}>
               {blind.mode === 'daily' ? '日线盲测' : '分时盲测'} · 起点 {blind.anchorDate} → 当前{' '}
               {blind.cursorDate}
               {blind.cursorTime ? ` ${blind.cursorTime}` : ''} · 标的池「{POOL_LABELS[blind.pool]}」
             </div>
           </div>
-          <button type="button" class="btn btn-sm" onClick={onClose}>
-            ✕
+          <button type="button" class="btn btn-sm btn-ghost btn-icon-sm" onClick={onClose} aria-label="关闭">
+            <X size={15} strokeWidth={1.8} />
           </button>
         </div>
 
@@ -243,7 +278,7 @@ export function BlindRevealModal({
               <div class={`val ${winRate >= 50 ? 'text-up' : 'text-down'}`}>
                 {judged.length > 0 ? `${winRate.toFixed(1)}%` : '--'}
               </div>
-              <div class="sub">
+              <div class="sub num">
                 正确 {correctCnt} / 已评 {judged.length} 次
               </div>
             </div>
@@ -251,7 +286,7 @@ export function BlindRevealModal({
             <div class="kpi-box">
               <div class="lbl">按判断复合收益</div>
               <div class={`val ${pctColorClass(stratRet)}`}>{formatPct(stratRet)}</div>
-              <div class="sub">基准一直持有 {formatPct(holdRet)}</div>
+              <div class="sub num">同期持有基准 {formatPct(holdRet)}</div>
             </div>
 
             <div class="kpi-box">
@@ -259,7 +294,7 @@ export function BlindRevealModal({
               <div class={`val ${pctColorClass(summary.totalReturnPct)}`}>
                 {formatPct(summary.totalReturnPct)}
               </div>
-              <div class="sub">
+              <div class="sub num">
                 已实现 {summary.realizedPnl >= 0 ? '+' : ''}
                 {summary.realizedPnl.toFixed(0)} · 浮盈 {summary.unrealizedPnl >= 0 ? '+' : ''}
                 {summary.unrealizedPnl.toFixed(0)}
@@ -268,16 +303,16 @@ export function BlindRevealModal({
           </div>
 
           {blind.records.length > 0 ? (
-            <div style={{ maxHeight: '280px', overflowY: 'auto' }}>
+            <div style={{ maxHeight: '280px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>步</th>
-                    <th>日期/时刻</th>
+                    <th>日期 / 时刻</th>
                     <th>操作</th>
                     <th>信心</th>
-                    <th>次日开盘</th>
-                    <th>次日收盘</th>
+                    <th class="td-right">次日开盘</th>
+                    <th class="td-right">次日收盘</th>
                     <th>判定</th>
                     <th>备注</th>
                   </tr>
@@ -286,7 +321,7 @@ export function BlindRevealModal({
                   {blind.records.map((r) => (
                     <tr key={`${r.step}-${r.date}-${r.time ?? ''}`}>
                       <td class="text-muted">#{r.step}</td>
-                      <td>
+                      <td class="mono" style={{ fontSize: '11px' }}>
                         {r.date} {r.time ?? ''}
                       </td>
                       <td>
@@ -298,14 +333,20 @@ export function BlindRevealModal({
                           {r.action === 'skip' ? '跳过' : ACTION_LABELS[r.action]}
                         </span>
                       </td>
-                      <td>{r.action === 'skip' ? '--' : `${r.confidence}/5`}</td>
-                      <td class={pctColorClass(r.nextOpenRet)}>{formatPct(r.nextOpenRet)}</td>
-                      <td class={pctColorClass(r.nextCloseRet)}>{formatPct(r.nextCloseRet)}</td>
+                      <td class="num">{r.action === 'skip' ? '--' : `${r.confidence}/5`}</td>
+                      <td class={`td-right ${pctColorClass(r.nextOpenRet)}`}>{formatPct(r.nextOpenRet)}</td>
+                      <td class={`td-right ${pctColorClass(r.nextCloseRet)}`}>{formatPct(r.nextCloseRet)}</td>
                       <td>
                         {r.correct === true ? (
-                          <span class="badge badge-up">✓ 正确</span>
+                          <span class="badge badge-up">
+                            <Check size={10} strokeWidth={2.4} />
+                            正确
+                          </span>
                         ) : r.correct === false ? (
-                          <span class="badge badge-down">✗ 错误</span>
+                          <span class="badge badge-down">
+                            <X size={10} strokeWidth={2.4} />
+                            错误
+                          </span>
                         ) : (
                           <span class="text-muted">--</span>
                         )}
@@ -317,7 +358,12 @@ export function BlindRevealModal({
               </table>
             </div>
           ) : (
-            <div class="empty-state">本局尚未提交判断记录</div>
+            <EmptyState
+              compact
+              icon={<ClipboardList size={18} strokeWidth={1.6} />}
+              title="本局未提交判断"
+              description="下局可使用 B / H / S / F 快捷键记录关键决策点"
+            />
           )}
         </div>
 
@@ -329,6 +375,7 @@ export function BlindRevealModal({
             退出盲测
           </button>
           <button type="button" class="btn btn-primary" onClick={onRestart}>
+            <RotateCcw size={13} strokeWidth={1.8} />
             再来一局
           </button>
         </div>
