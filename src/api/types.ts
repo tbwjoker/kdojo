@@ -7,22 +7,37 @@ export type ChartPeriod = 'time' | BarPeriod;
 export type AdjustMode = 'qfq' | 'hfq' | 'none';
 export type QuizMode = 'daily' | 'minute';
 export type QuizPool = 'all' | 'limitup' | 'broken' | 'first_board' | 'board2plus';
-export type JournalMode = 'daily' | 'minute' | 'free';
+export type JournalMode = 'daily' | 'minute' | 'free' | 'news';
 export type JournalAction = 'buy' | 'sell' | 'hold' | 'flat';
 export type SentimentPhase = 'ice' | 'repair' | 'climax' | 'ebb';
 export type StockRole = 'leader' | 'follower' | 'laggard' | 'unknown';
 export type OverviewBucket = 'week' | 'month';
+export type NewsQuizKind = 'surge' | 'plunge' | 'any';
+
+export interface CoachSettings {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+}
 
 export interface Settings {
   dataDir: string | null;
   theme: ThemeMode;
   upColor: UpColorMode;
+  coach: CoachSettings;
 }
 
 export interface SettingsPatch {
   dataDir?: string | null;
   theme?: ThemeMode;
-  upColor?: UpColorMode;
+  upColor?: 'red';
+  coach?: Partial<CoachSettings>;
+}
+
+export interface MetaExtras {
+  themes: { start: string; end: string } | null;
+  news: { days: number; start: string; end: string } | null;
+  error?: string;
 }
 
 export interface MetaInfo {
@@ -30,6 +45,7 @@ export interface MetaInfo {
   dailyRange: [string, string];
   minuteRange: [string, string] | null;
   symbolCount: number;
+  extras: MetaExtras;
 }
 
 export interface SymbolItem {
@@ -100,16 +116,106 @@ export interface SentimentDay {
   totalAmount: number; // 元
 }
 
+export interface StockPlate {
+  name: string;
+  reason?: string;
+}
+
 export interface LadderStock {
   code: string;
   name: string;
   board: number;
   isLimitUp: boolean;
   broken: boolean;
-  pctChg: number;
-  amount: number; // 元
-  turnover: number; // %
-  circMv: number; // 元
+  pctChg: number | null;
+  amount: number | null;
+  turnover: number | null;
+  circMv: number | null;
+  plates?: StockPlate[];
+  reason?: string;
+}
+
+export interface ThemeLeader {
+  code: string;
+  name: string;
+  board: number;
+  firstLimitTime: string | null;
+}
+
+export interface ThemeItem {
+  plate: string;
+  count: number;
+  maxBoard: number;
+  leaders: ThemeLeader[];
+  reason?: string;
+}
+
+export interface NewsQuizItem {
+  id: string;
+  time: string; // YYYY-MM-DD HH:MM:SS
+  title: string;
+  content: string;
+}
+
+export interface NewsItem extends NewsQuizItem {
+  level: string;
+}
+
+export interface NewsQuiz {
+  quizId: string;
+  date: string;
+  code: string;
+  name: string;
+  items: NewsQuizItem[];
+}
+
+export interface NewsQuizAnswerInput {
+  quizId: string;
+  picks: string[];
+  direction: 'up' | 'down';
+  strength: 1 | 2 | 3;
+  note?: string;
+}
+
+export interface NewsMinuteMarker {
+  id: string;
+  time: string; // HH:MM or YYYY-MM-DD HH:MM:SS
+  t: number;
+}
+
+export interface NewsQuizAnswerResult {
+  correctIds: string[];
+  pickedCorrect: string[];
+  falsePicks: string[];
+  directionCorrect: boolean;
+  actualPct: number;
+  reason?: string;
+  plates?: StockPlate[];
+  minute?: {
+    bars: Bar[];
+    markers: NewsMinuteMarker[];
+  };
+  journalId: number;
+}
+
+export interface NewsQuizRecentPoint {
+  id: number;
+  quizId?: string;
+  date: string;
+  code: string;
+  name?: string;
+  hit: boolean;
+  precision: number;
+  directionCorrect: boolean;
+  createdAt: string;
+}
+
+export interface NewsStats {
+  quizzes: number;
+  hitRate: number;
+  precision: number;
+  directionAccuracy: number;
+  recent: NewsQuizRecentPoint[];
 }
 
 export interface QuizInfo {
@@ -120,12 +226,12 @@ export interface QuizInfo {
 }
 
 export interface JournalEntryInput {
-  quizId?: string;
+  quizId?: string | null;
   mode: JournalMode;
   code: string;
   date: string;
   stepDate: string;
-  stepTime?: string;
+  stepTime?: string | null;
   action: JournalAction;
   confidence: number; // 1..5
   note: string;
@@ -153,6 +259,10 @@ export interface JournalEntry extends JournalEntryInput {
   name?: string;
   sentimentSnapshot: SentimentDay | null;
   outcome: JournalOutcome | null;
+  picks?: string[];
+  correctIds?: string[];
+  actualPct?: number;
+  directionCorrect?: boolean;
 }
 
 export interface StatBucket {
@@ -160,6 +270,10 @@ export interface StatBucket {
   evaluated: number;
   correct: number;
   accuracy: number | null; // 0..1 (null when evaluated === 0)
+}
+
+export interface CalibrationBucket extends StatBucket {
+  confidence: number; // 1..5
 }
 
 export interface JournalStatsParams {
@@ -173,11 +287,34 @@ export interface JournalStats {
   byMode: Record<string, StatBucket>;
   byAction: Record<string, StatBucket>;
   bySentiment: Record<string, StatBucket>;
-  byConfidence?: Record<string, StatBucket>;
+  byConfidence: Record<string, StatBucket>;
+  calibration: CalibrationBucket[];
   byPool?: Record<string, StatBucket>;
   byPhase?: Record<string, StatBucket>;
   byRole?: Record<string, StatBucket>;
   byMonth?: Record<string, StatBucket>;
+}
+
+export interface MistakeReview {
+  stage: number; // 0..4
+  dueDate: string; // YYYY-MM-DD
+  lastReviewedAt: string | null;
+}
+
+export interface MistakeEntry extends JournalEntry {
+  review: MistakeReview;
+}
+
+export interface CoachReviewResult {
+  markdown: string;
+}
+
+export interface CoachHistoryItem {
+  key: string;
+  entryIds: number[];
+  markdown: string;
+  createdAt: string;
+  model: string;
 }
 
 export interface PhaseCheckin {

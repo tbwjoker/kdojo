@@ -1,5 +1,5 @@
 use crate::engine::{Result, data_error};
-use crate::model::{PhaseCheckin, Settings, StoredEntry};
+use crate::model::{CoachHistory, PhaseCheckin, Review, Settings, StoredEntry};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::path::Path;
@@ -17,7 +17,9 @@ impl LocalDb {
             CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS drawings (code TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS phase_checkins (date TEXT PRIMARY KEY, phase TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
-            PRAGMA user_version=2;").map_err(data_error)?;
+            CREATE TABLE IF NOT EXISTS mistake_reviews (entry_id INTEGER PRIMARY KEY REFERENCES journal(id) ON DELETE CASCADE, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS coach_reviews (cache_key TEXT PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL, markdown TEXT NOT NULL);
+            PRAGMA user_version=3;").map_err(data_error)?;
         Ok(Self { connection })
     }
 
@@ -109,6 +111,85 @@ impl LocalDb {
             params![date, phase, note, created],
         ).map_err(data_error)?;
         Ok(())
+    }
+
+    pub fn entry_created_at(&self, id: i64) -> Result<String> {
+        self.connection
+            .query_row("SELECT created_at FROM journal WHERE id=?", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(data_error)?
+            .ok_or_else(|| "日志不存在".into())
+    }
+
+    pub fn review(&self, id: i64) -> Result<Option<Review>> {
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload FROM mistake_reviews WHERE entry_id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(data_error)?;
+        payload
+            .map(|payload| serde_json::from_str(&payload))
+            .transpose()
+            .map_err(data_error)
+    }
+
+    pub fn save_review(&self, id: i64, review: &Review) -> Result<()> {
+        self.connection.execute("INSERT INTO mistake_reviews(entry_id,payload) VALUES (?,?) ON CONFLICT(entry_id) DO UPDATE SET payload=excluded.payload", params![id, serde_json::to_string(review).map_err(data_error)?]).map_err(data_error)?;
+        Ok(())
+    }
+
+    pub fn cached_coach(&self, key: &str) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT markdown FROM coach_reviews WHERE cache_key=?",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(data_error)
+    }
+
+    pub fn save_coach(&self, key: &str, model: &str, markdown: &str) -> Result<()> {
+        let created = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.connection.execute(
+            "INSERT INTO coach_reviews(cache_key,created_at,model,markdown) VALUES (?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET created_at=excluded.created_at,model=excluded.model,markdown=excluded.markdown",
+            params![key, created, model, markdown],
+        ).map_err(data_error)?;
+        Ok(())
+    }
+
+    pub fn coach_history(&self) -> Result<Vec<CoachHistory>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT cache_key,created_at,model,markdown FROM coach_reviews ORDER BY created_at DESC,cache_key")
+            .map_err(data_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(data_error)?;
+        rows.map(|row| {
+            let (key, created_at, model, markdown) = row.map_err(data_error)?;
+            Ok(CoachHistory {
+                entry_ids: serde_json::from_str(&key).map_err(data_error)?,
+                key,
+                created_at,
+                model,
+                markdown,
+            })
+        })
+        .collect()
     }
 
     pub fn phase_checkins(

@@ -1,7 +1,8 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
   Activity,
   Award,
+  BookMarked,
   CandlestickChart,
   Check,
   ClipboardList,
@@ -9,9 +10,11 @@ import {
   Loader2,
   Play,
   RotateCcw,
+  Tag,
   X,
 } from 'lucide-preact';
-import type { MetaInfo, QuizMode, QuizPool } from '../api/types';
+import { backend } from '../api/backend';
+import type { LadderStock, MetaInfo, QuizMode, QuizPool } from '../api/types';
 import type { BlindSession } from '../state/types';
 import {
   ACTION_LABELS,
@@ -21,7 +24,8 @@ import {
   pctColorClass,
 } from '../utils/format';
 import { getAccountSummary } from '../utils/simAccount';
-import { EmptyState } from './UiPrimitives';
+import { CoachReviewSection } from './CoachReviewBox';
+import { EmptyState, ToggleSwitch } from './UiPrimitives';
 
 interface BlindLaunchModalProps {
   open: boolean;
@@ -33,6 +37,7 @@ interface BlindLaunchModalProps {
     start?: string;
     end?: string;
     maxSteps: number;
+    hideThemes?: boolean;
   }) => void;
   onClose: () => void;
 }
@@ -49,6 +54,7 @@ export function BlindLaunchModal({
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
   const [maxSteps, setMaxSteps] = useState(20);
+  const [hideThemes, setHideThemes] = useState(false);
 
   if (!open) return null;
 
@@ -177,6 +183,23 @@ export function BlindLaunchModal({
                 </div>
               </div>
             )}
+
+            {/* Advanced theme hiding switch (default OFF = show theme names, hide reasons) */}
+            <div class="kv-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', padding: '10px 12px' }}>
+              <div>
+                <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-bright)' }}>
+                  隐藏题材（进阶）
+                </div>
+                <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                  默认关闭（盲测中展示题材名，隐藏涨停归因文字；开启后连题材名也一并隐藏）
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={hideThemes}
+                onChange={setHideThemes}
+                ariaLabel="隐藏题材（进阶）"
+              />
+            </div>
           </div>
         </div>
 
@@ -195,6 +218,7 @@ export function BlindLaunchModal({
                 start: start || undefined,
                 end: end || undefined,
                 maxSteps,
+                hideThemes,
               })
             }
           >
@@ -214,6 +238,9 @@ export function BlindLaunchModal({
 interface BlindRevealModalProps {
   open: boolean;
   blind: BlindSession | null;
+  asOf?: string;
+  coachReady: boolean;
+  onOpenSettings: () => void;
   onRestart: () => void;
   onExit: () => void;
   onClose: () => void;
@@ -222,10 +249,45 @@ interface BlindRevealModalProps {
 export function BlindRevealModal({
   open,
   blind,
+  asOf,
+  coachReady,
+  onOpenSettings,
   onRestart,
   onExit,
   onClose,
 }: BlindRevealModalProps) {
+  const [revealedStock, setRevealedStock] = useState<LadderStock | null>(null);
+
+  useEffect(() => {
+    if (!open || !blind) {
+      setRevealedStock(null);
+      return;
+    }
+    let alive = true;
+    setRevealedStock(null);
+    backend
+      .getLadder(blind.anchorDate, true, asOf)
+      .then((list) => {
+        if (!alive) return;
+        const hit = list.find((s) => s.code === blind.code) ?? null;
+        setRevealedStock(hit);
+      })
+      .catch(() => {
+        if (alive) setRevealedStock(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, blind?.code, blind?.anchorDate, asOf]);
+
+  const journalIds = useMemo(
+    () =>
+      (blind?.records ?? [])
+        .map((r) => r.journalId)
+        .filter((id): id is number => typeof id === 'number'),
+    [blind?.records]
+  );
+
   if (!open || !blind) return null;
 
   const judged = blind.records.filter((r) => r.action !== 'skip' && r.correct !== null);
@@ -250,12 +312,13 @@ export function BlindRevealModal({
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal-box wide" onClick={(e) => e.stopPropagation()}>
+      <div class="modal-box wide" onClick={(e) => e.stopPropagation()} data-testid="blind-reveal-modal">
         <div class="modal-header">
           <div>
             <h3>
               <Award size={15} strokeWidth={1.8} class="text-warn" />
-              盲测揭晓：{blind.name}
+              {blind.mistakeReview ? '错题复习揭晓：' : '盲测揭晓：'}
+              {blind.name}
               <span class="mono text-muted" style={{ fontSize: '12px', fontWeight: 500 }}>
                 {blind.code}
               </span>
@@ -272,6 +335,67 @@ export function BlindRevealModal({
         </div>
 
         <div class="modal-body">
+          {/* Mistake Review Outcome Callout */}
+          {blind.mistakeReview && (
+            <div
+              class={`calibration-diagnosis ${
+                blind.mistakeReview.result?.correct ? 'tone-good' : 'tone-warn'
+              }`}
+              data-testid="mistake-review-result"
+            >
+              <BookMarked size={14} strokeWidth={1.8} style={{ flexShrink: 0 }} />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                <div>
+                  {blind.mistakeReview.result ? (
+                    blind.mistakeReview.result.correct ? (
+                      <>
+                        <strong>错题复习答对！</strong> 已从 Stage {blind.mistakeReview.stage} 升级至{' '}
+                        <strong class="num">Stage {blind.mistakeReview.result.review.stage}</strong>，下次复习日期{' '}
+                        <span class="mono">{blind.mistakeReview.result.review.dueDate}</span>
+                      </>
+                    ) : (
+                      <>
+                        <strong>错题复习仍判错</strong>：已重置回{' '}
+                        <strong class="num">Stage 0</strong>，下次复习日期{' '}
+                        <span class="mono">{blind.mistakeReview.result.review.dueDate}</span>
+                      </>
+                    )
+                  ) : (
+                    <>错题复习会话（原 Stage {blind.mistakeReview.stage}），提交判断后自动更新间隔计划</>
+                  )}
+                </div>
+                <div class="text-muted" style={{ fontSize: '11px' }}>
+                  当初原判：{ACTION_LABELS[blind.mistakeReview.originalAction]}
+                  {blind.mistakeReview.originalNote ? ` · 原备注：${blind.mistakeReview.originalNote}` : ''}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Revealed Theme & Attribution */}
+          {revealedStock && (revealedStock.plates?.length || revealedStock.reason) && (
+            <div class="kv-card" style={{ padding: '10px 12px' }}>
+              <div class="kv-label" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginBottom: '5px' }}>
+                <Tag size={11} /> 起点日题材与归因（揭晓可见）
+              </div>
+              {revealedStock.plates && revealedStock.plates.length > 0 && (
+                <div class="theme-pills-wrap" style={{ marginBottom: revealedStock.reason ? '6px' : 0 }}>
+                  {revealedStock.plates.map((pl) => (
+                    <span key={pl.name} class="theme-pill">
+                      {pl.name}
+                      {pl.reason ? ` · ${pl.reason}` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {revealedStock.reason && (
+                <div style={{ fontSize: '11.5px', color: 'var(--text-primary)', lineHeight: 1.5 }}>
+                  {revealedStock.reason}
+                </div>
+              )}
+            </div>
+          )}
+
           <div class="kpi-row">
             <div class="kpi-box">
               <div class="lbl">本局判断胜率</div>
@@ -303,7 +427,7 @@ export function BlindRevealModal({
           </div>
 
           {blind.records.length > 0 ? (
-            <div style={{ maxHeight: '280px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
+            <div style={{ maxHeight: '240px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
               <table class="data-table">
                 <thead>
                   <tr>
@@ -363,6 +487,20 @@ export function BlindRevealModal({
               icon={<ClipboardList size={18} strokeWidth={1.6} />}
               title="本局未提交判断"
               description="下局可使用 B / H / S / F 快捷键记录关键决策点"
+            />
+          )}
+
+          {/* AI Coach Review on Blind Test Reveal */}
+          {journalIds.length > 0 && (
+            <CoachReviewSection
+              entryIds={journalIds}
+              coachReady={coachReady}
+              onOpenSettings={() => {
+                onClose();
+                onOpenSettings();
+              }}
+              label="AI 教练点评本局"
+              compact
             />
           )}
         </div>

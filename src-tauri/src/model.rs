@@ -7,6 +7,8 @@ pub struct Settings {
     pub data_dir: Option<String>,
     pub theme: String,
     pub up_color: String,
+    #[serde(default)]
+    pub coach: CoachSettings,
 }
 
 impl Default for Settings {
@@ -15,6 +17,7 @@ impl Default for Settings {
             data_dir: None,
             theme: "dark".into(),
             up_color: "red".into(),
+            coach: CoachSettings::default(),
         }
     }
 }
@@ -26,6 +29,7 @@ pub struct Meta {
     pub daily_range: [String; 2],
     pub minute_range: Option<[String; 2]>,
     pub symbol_count: usize,
+    pub extras: ExtrasMeta,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,6 +148,10 @@ pub struct LadderEntry {
     pub amount: Option<f64>,
     pub turnover: Option<f64>,
     pub circ_mv: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plates: Option<Vec<Plate>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -186,6 +194,8 @@ pub struct StoredEntry {
     #[serde(flatten)]
     pub entry: JournalInput,
     pub sentiment_snapshot: Option<Sentiment>,
+    #[serde(default, flatten)]
+    pub news: Option<NewsEvaluation>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -257,6 +267,225 @@ pub struct Stats {
     pub by_phase: BTreeMap<String, Counts>,
     pub by_role: BTreeMap<String, Counts>,
     pub by_month: BTreeMap<String, Counts>,
+    pub calibration: Vec<Calibration>,
+}
+
+impl Stats {
+    pub fn calibrate(&mut self) {
+        self.calibration = (1..=5)
+            .map(|confidence| Calibration {
+                confidence,
+                counts: self
+                    .by_confidence
+                    .get(&confidence.to_string())
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct CoachSettings {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ExtrasMeta {
+    pub themes: Option<DateRange>,
+    pub news: Option<NewsRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DateRange {
+    pub start: String,
+    pub end: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NewsRange {
+    pub days: usize,
+    pub start: String,
+    pub end: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Plate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeLeader {
+    pub code: String,
+    pub name: String,
+    pub board: i32,
+    pub first_limit_time: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Theme {
+    pub plate: String,
+    pub count: usize,
+    pub max_board: i32,
+    pub leaders: Vec<ThemeLeader>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NewsItem {
+    #[serde(with = "news_id")]
+    pub id: i64,
+    pub time: String,
+    pub title: String,
+    pub content: String,
+    pub level: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NewsQuizItem {
+    #[serde(with = "news_id")]
+    pub id: i64,
+    pub time: String,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsQuiz {
+    pub quiz_id: String,
+    pub date: String,
+    pub code: String,
+    pub name: String,
+    pub items: Vec<NewsQuizItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsEvaluation {
+    #[serde(with = "news_ids")]
+    pub picks: Vec<i64>,
+    #[serde(with = "news_ids")]
+    pub correct_ids: Vec<i64>,
+    pub direction_correct: bool,
+    pub actual_pct: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsAnswer {
+    pub journal_id: i64,
+    #[serde(with = "news_ids")]
+    pub correct_ids: Vec<i64>,
+    #[serde(with = "news_ids")]
+    pub picked_correct: Vec<i64>,
+    #[serde(with = "news_ids")]
+    pub false_picks: Vec<i64>,
+    pub direction_correct: bool,
+    pub actual_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plates: Option<Vec<Plate>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minute: Option<NewsMinute>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NewsMinute {
+    pub bars: Vec<Bar>,
+    pub markers: Vec<NewsMarker>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NewsMarker {
+    #[serde(with = "news_id")]
+    pub id: i64,
+    pub time: String,
+    pub t: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsStats {
+    pub quizzes: usize,
+    pub hit_rate: f64,
+    pub precision: f64,
+    pub direction_accuracy: f64,
+    pub recent: Vec<NewsRecent>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsRecent {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiz_id: Option<String>,
+    pub date: String,
+    pub code: String,
+    pub hit: bool,
+    pub precision: f64,
+    pub direction_correct: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsAnswerInput {
+    pub quiz_id: String,
+    #[serde(with = "news_ids")]
+    pub picks: Vec<i64>,
+    pub direction: String,
+    pub strength: u8,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Calibration {
+    pub confidence: u8,
+    #[serde(flatten)]
+    pub counts: Counts,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub stage: u8,
+    pub due_date: String,
+    pub last_reviewed_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Mistake {
+    #[serde(flatten)]
+    pub entry: JournalEntry,
+    pub review: Review,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoachResponse {
+    pub markdown: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachHistory {
+    pub key: String,
+    pub entry_ids: Vec<i64>,
+    pub created_at: String,
+    pub model: String,
+    pub markdown: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,4 +496,57 @@ pub struct WatchEntry {
     pub last_close: Option<f64>,
     pub pct_chg: Option<f64>,
     pub date: String,
+}
+
+/// 新闻 id 对前端统一序列化为字符串，读取时数字和字符串都接受。
+pub mod news_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    pub(crate) enum Raw {
+        Number(i64),
+        Text(String),
+    }
+
+    impl Raw {
+        pub(crate) fn value<E: serde::de::Error>(self) -> Result<i64, E> {
+            match self {
+                Raw::Number(value) => Ok(value),
+                Raw::Text(text) => text
+                    .trim()
+                    .parse()
+                    .map_err(|_| E::custom("新闻 id 必须为整数")),
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        Raw::deserialize(deserializer)?.value()
+    }
+}
+
+pub mod news_ids {
+    use super::news_id::Raw;
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ids: &[i64], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(ids.len()))?;
+        for id in ids {
+            sequence.serialize_element(&id.to_string())?;
+        }
+        sequence.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<i64>, D::Error> {
+        Vec::<Raw>::deserialize(deserializer)?
+            .into_iter()
+            .map(Raw::value)
+            .collect()
+    }
 }

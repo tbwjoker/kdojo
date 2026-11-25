@@ -8,18 +8,29 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub struct Backend {
-    local: LocalDb,
+    pub(crate) local: LocalDb,
     engine: Option<Engine>,
     load_error: Option<String>,
+    pub(crate) news_quizzes: std::collections::HashMap<String, crate::extras::PendingNewsQuiz>,
+    pub(crate) coach_keys: Box<dyn crate::coach::CoachKeyStore>,
 }
 
 impl Backend {
     pub fn open(app_data: &Path) -> Result<Self> {
+        Self::open_with_keys(app_data, Box::new(crate::coach::Keychain))
+    }
+
+    pub fn open_with_keys(
+        app_data: &Path,
+        coach_keys: Box<dyn crate::coach::CoachKeyStore>,
+    ) -> Result<Self> {
         let local = LocalDb::open(app_data)?;
         let mut backend = Self {
             local,
             engine: None,
             load_error: None,
+            news_quizzes: std::collections::HashMap::new(),
+            coach_keys,
         };
         if let Some(directory) = backend.local.settings()?.data_dir {
             match Engine::open(Path::new(&directory)) {
@@ -46,9 +57,23 @@ impl Backend {
         let object = patch.as_object().ok_or("patch 必须为设置对象")?;
         let mut settings = self.local.settings()?;
         for key in object.keys() {
-            if !matches!(key.as_str(), "dataDir" | "theme" | "upColor") {
+            if !matches!(key.as_str(), "dataDir" | "theme" | "upColor" | "coach") {
                 return Err(format!("未知设置项：{key}"));
             }
+        }
+        if let Some(coach) = object.get("coach") {
+            let patch = coach.as_object().ok_or("coach 必须为设置对象")?;
+            let mut merged = serde_json::to_value(&settings.coach).map_err(data_error)?;
+            for (key, value) in patch {
+                if !matches!(key.as_str(), "enabled" | "baseUrl" | "model") {
+                    return Err(
+                        "coach 只接受 enabled、baseUrl、model；密钥请用 coach_set_key".into(),
+                    );
+                }
+                merged[key] = value.clone();
+            }
+            settings.coach = serde_json::from_value(merged).map_err(|_| "教练设置格式错误")?;
+            crate::coach::validate_settings(&settings.coach)?;
         }
         if let Some(theme) = object.get("theme") {
             let theme = theme.as_str().ok_or("theme 必须为 dark 或 light")?;
@@ -85,17 +110,30 @@ impl Backend {
         if let Some(engine) = replacement {
             self.engine = engine;
             self.load_error = None;
+            self.news_quizzes.clear();
         }
         Ok(settings)
     }
 
     pub fn journal_add(&mut self, entry: JournalInput) -> Result<Value> {
+        if entry.mode == "news" {
+            return Err("新闻日志请通过 news_quiz_answer 创建".into());
+        }
+        self.save_journal(entry, None)
+    }
+
+    pub(crate) fn save_journal(
+        &mut self,
+        entry: JournalInput,
+        news: Option<NewsEvaluation>,
+    ) -> Result<Value> {
         let engine = self.engine()?;
         engine.validate_entry(&entry)?;
         let sentiment_snapshot = engine.snapshot(&entry.mode, &entry.step_date);
         let id = self.local.add_entry(&StoredEntry {
             entry,
             sentiment_snapshot,
+            news,
         })?;
         Ok(json!({ "id":id }))
     }
@@ -106,11 +144,10 @@ impl Backend {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let engine = self.engine()?;
         entries
             .into_iter()
             .map(|(id, created_at, stored)| {
-                let outcome = engine.outcome(&stored.entry)?;
+                let outcome = self.stored_outcome(&stored)?;
                 Ok(JournalEntry {
                     id,
                     created_at,
@@ -123,6 +160,19 @@ impl Backend {
 
     pub fn journal_outcome(&mut self, id: i64) -> Result<Outcome> {
         let stored = self.local.entry(id)?;
+        self.stored_outcome(&stored)
+    }
+
+    pub(crate) fn stored_outcome(&mut self, stored: &StoredEntry) -> Result<Outcome> {
+        if let Some(news) = &stored.news {
+            return Ok(Outcome {
+                available: true,
+                next_date: Some(stored.entry.step_date.clone()),
+                next_close_ret: Some(news.actual_pct),
+                correct: Some(news.direction_correct),
+                ..Outcome::unavailable()
+            });
+        }
         self.engine()?.outcome(&stored.entry)
     }
 
@@ -132,8 +182,8 @@ impl Backend {
         pool: Option<&str>,
         since: Option<&str>,
     ) -> Result<Stats> {
-        if mode.is_some_and(|mode| !matches!(mode, "daily" | "minute" | "free")) {
-            return Err("日志模式应为 daily、minute 或 free".into());
+        if mode.is_some_and(|mode| !matches!(mode, "daily" | "minute" | "free" | "news")) {
+            return Err("日志模式应为 daily、minute、free 或 news".into());
         }
         if let Some(pool) = pool {
             valid_pool(pool)?;
@@ -158,11 +208,11 @@ impl Backend {
             ..Stats::default()
         };
         if entries.is_empty() {
+            stats.calibrate();
             return Ok(stats);
         }
-        let engine = self.engine()?;
         for (_, created, stored) in entries {
-            let outcome = engine.outcome(&stored.entry)?;
+            let outcome = self.stored_outcome(&stored)?;
             stats
                 .by_confidence
                 .entry(stored.entry.confidence.to_string())
@@ -210,6 +260,7 @@ impl Backend {
                 .or_default()
                 .add(&outcome);
         }
+        stats.calibrate();
         Ok(stats)
     }
 

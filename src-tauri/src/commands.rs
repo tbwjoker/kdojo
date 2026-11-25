@@ -100,8 +100,145 @@ pub async fn get_sentiment_overview(
 }
 
 #[tauri::command]
-pub async fn get_ladder(state: State<'_, AppState>, date: String) -> Result<Vec<LadderEntry>> {
-    execute(state, move |backend| backend.engine()?.ladder(&date)).await
+pub async fn get_ladder(
+    state: State<'_, AppState>,
+    date: String,
+    reveal_reasons: Option<bool>,
+    as_of: Option<String>,
+) -> Result<Vec<LadderEntry>> {
+    execute(state, move |backend| {
+        backend
+            .engine()?
+            .ladder_visible(&date, reveal_reasons.unwrap_or(true), as_of.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_themes(
+    state: State<'_, AppState>,
+    date: String,
+    as_of: Option<String>,
+) -> Result<Vec<Theme>> {
+    execute(state, move |backend| {
+        backend.engine()?.themes(&date, as_of.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_news(
+    state: State<'_, AppState>,
+    start: String,
+    end: String,
+    limit: Option<usize>,
+    query: Option<String>,
+) -> Result<Vec<NewsItem>> {
+    execute(state, move |backend| {
+        backend
+            .engine()?
+            .news(&start, &end, limit, query.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn news_quiz_random(
+    state: State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<NewsQuiz> {
+    execute(state, move |backend| {
+        backend.news_quiz_random(kind.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn news_quiz_answer(
+    state: State<'_, AppState>,
+    quiz_id: String,
+    picks: Value,
+    direction: String,
+    strength: u8,
+    note: Option<String>,
+) -> Result<NewsAnswer> {
+    execute(state, move |backend| {
+        let input: NewsAnswerInput = serde_json::from_value(serde_json::json!({
+            "quizId": quiz_id,
+            "picks": picks,
+            "direction": direction,
+            "strength": strength,
+            "note": note.unwrap_or_default(),
+        }))
+        .map_err(|_| "新闻题作答参数格式错误")?;
+        backend.news_quiz_answer(input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn news_stats(state: State<'_, AppState>) -> Result<NewsStats> {
+    execute(state, |backend| backend.news_stats()).await
+}
+
+#[tauri::command]
+pub async fn mistakes_list(state: State<'_, AppState>, due: Option<bool>) -> Result<Vec<Mistake>> {
+    execute(state, move |backend| backend.mistakes_list(due)).await
+}
+
+#[tauri::command]
+pub async fn mistake_review(state: State<'_, AppState>, id: i64, correct: bool) -> Result<Review> {
+    execute(state, move |backend| backend.mistake_review(id, correct)).await
+}
+
+#[tauri::command]
+pub async fn coach_set_key(state: State<'_, AppState>, key: String) -> Result<Value> {
+    execute(state, move |backend| backend.coach_set_key(&key)).await
+}
+
+#[tauri::command]
+pub async fn coach_has_key(state: State<'_, AppState>) -> Result<bool> {
+    execute(state, |backend| backend.coach_has_key()).await
+}
+
+#[tauri::command]
+pub async fn coach_review(
+    state: State<'_, AppState>,
+    entry_ids: Vec<i64>,
+    refresh: Option<bool>,
+) -> Result<CoachResponse> {
+    use crate::coach::CoachPlan;
+    let shared = state.0.clone();
+    let plan = execute(state, move |backend| {
+        backend.coach_prepare(&entry_ids, refresh.unwrap_or(false))
+    })
+    .await?;
+    let request = match plan {
+        CoachPlan::Cached(response) => return Ok(response),
+        CoachPlan::Request(request) => request,
+    };
+    // HTTP 请求可能长达 120 秒，期间不持有后端锁。
+    let (request, markdown) = tauri::async_runtime::spawn_blocking(move || {
+        let markdown = crate::coach::call(&request);
+        (request, markdown)
+    })
+    .await
+    .map_err(|error| format!("本地任务执行失败：{error}"))?;
+    let markdown = markdown?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let backend = shared.lock().map_err(|_| "本地数据状态锁定失败")?;
+        backend.coach_finish(&request, markdown)
+    })
+    .await
+    .map_err(|error| format!("本地任务执行失败：{error}"))?
+}
+
+#[tauri::command]
+pub async fn coach_history(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<CoachHistory>> {
+    execute(state, move |backend| backend.coach_history(limit)).await
 }
 
 #[tauri::command]

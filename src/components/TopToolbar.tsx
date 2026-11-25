@@ -1,9 +1,13 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CandleType } from 'klinecharts';
 import {
+  BookMarked,
   Camera,
+  ChevronDown,
   Columns2,
   EyeOff,
   LayoutGrid,
+  Newspaper,
   PanelBottom,
   PanelRight,
   Rewind,
@@ -36,6 +40,9 @@ interface TopToolbarProps {
   onOpenIndicators: () => void;
   onToggleReplay: () => void;
   onOpenBlindTest: () => void;
+  onOpenNewsQuiz: () => void;
+  onOpenMistakeBook: () => void;
+  dueMistakeCount?: number;
   onChangeLayout: (m: LayoutMode) => void;
   onScreenshot: () => void;
   onToggleRight: () => void;
@@ -69,12 +76,54 @@ export function TopToolbar({
   onOpenIndicators,
   onToggleReplay,
   onOpenBlindTest,
+  onOpenNewsQuiz,
+  onOpenMistakeBook,
+  dueMistakeCount = 0,
   onChangeLayout,
   onScreenshot,
   onToggleRight,
   onToggleBottom,
   onOpenSettings,
 }: TopToolbarProps) {
+  const [blindMenuOpen, setBlindMenuOpen] = useState(false);
+  const [blindMenuPos, setBlindMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 44 });
+  const blindBtnRef = useRef<HTMLButtonElement>(null);
+  const blindMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!blindMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (
+        blindMenuRef.current &&
+        !blindMenuRef.current.contains(t) &&
+        blindBtnRef.current &&
+        !blindBtnRef.current.contains(t)
+      ) {
+        setBlindMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBlindMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [blindMenuOpen]);
+
+  const toggleBlindMenu = () => {
+    if (!blindMenuOpen && blindBtnRef.current) {
+      const rect = blindBtnRef.current.getBoundingClientRect();
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const left = Math.max(8, Math.min(vw - 248, rect.left));
+      setBlindMenuPos({ left, top: rect.bottom + 6 });
+    }
+    setBlindMenuOpen((o) => !o);
+  };
+
   return (
     <header class="top-bar" data-tauri-drag-region>
       {/* Brand Mark (Pure English KDojo + Dojo/Candlestick SVG) */}
@@ -247,21 +296,92 @@ export function TopToolbar({
             <span>{isReplayActive ? '回放中' : '回放'}</span>
           </button>
 
-          {/* Blind Test */}
-          <button
-            type="button"
-            class={`tb-btn ${isBlindActive ? 'active-blind' : ''}`}
-            data-tour="blind"
-            onClick={onOpenBlindTest}
-            {...tip('盲测盘感训练（隐藏代码与日期）')}
-          >
-            {isBlindActive ? (
-              <span class="tb-status-dot" />
-            ) : (
-              <EyeOff size={14} strokeWidth={1.75} />
+          {/* Blind Test Dropdown Menu (Daily/Minute Blind + News Quiz + Mistake Book) */}
+          <div class="tb-dropdown-wrap">
+            <button
+              ref={blindBtnRef}
+              type="button"
+              class={`tb-btn ${isBlindActive || blindMenuOpen ? 'active-blind' : ''}`}
+              data-tour="blind"
+              data-testid="topbar-blind-menu"
+              onClick={toggleBlindMenu}
+              {...tip('盲测盘感训练 / 新闻辨析训练 / 错题复习')}
+            >
+              {isBlindActive ? (
+                <span class="tb-status-dot" />
+              ) : (
+                <EyeOff size={14} strokeWidth={1.75} />
+              )}
+              <span>{isBlindActive ? '盲测中' : '盲测'}</span>
+              <ChevronDown size={11} strokeWidth={2} />
+            </button>
+
+            {blindMenuOpen && (
+              <div
+                ref={blindMenuRef}
+                class="tb-dropdown-menu"
+                role="menu"
+                style={{ left: `${blindMenuPos.left}px`, top: `${blindMenuPos.top}px` }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="tb-dropdown-item"
+                  data-testid="menu-blind-chart"
+                  onClick={() => {
+                    setBlindMenuOpen(false);
+                    onOpenBlindTest();
+                  }}
+                >
+                  <EyeOff size={13} strokeWidth={1.8} class="text-accent" />
+                  <div>
+                    <div class="tb-dropdown-title">日线 / 分时盲测</div>
+                    <div class="tb-dropdown-desc">隐藏代码与日期，训练盘感与买卖点</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="tb-dropdown-item"
+                  data-testid="menu-blind-news"
+                  onClick={() => {
+                    setBlindMenuOpen(false);
+                    onOpenNewsQuiz();
+                  }}
+                >
+                  <Newspaper size={13} strokeWidth={1.8} class="text-up" />
+                  <div>
+                    <div class="tb-dropdown-title">新闻辨析训练</div>
+                    <div class="tb-dropdown-desc">10 条同期快讯中辨认真正催化</div>
+                  </div>
+                </button>
+                <div class="tb-dropdown-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="tb-dropdown-item"
+                  data-testid="menu-blind-mistakes"
+                  onClick={() => {
+                    setBlindMenuOpen(false);
+                    onOpenMistakeBook();
+                  }}
+                >
+                  <BookMarked size={13} strokeWidth={1.8} class="text-warn" />
+                  <div style={{ flex: 1 }}>
+                    <div class="tb-dropdown-title">
+                      错题本复习
+                      {dueMistakeCount > 0 && (
+                        <span class="badge badge-up num" style={{ marginLeft: '6px' }}>
+                          {dueMistakeCount} 待复习
+                        </span>
+                      )}
+                    </div>
+                    <div class="tb-dropdown-desc">回到当初出错那一步隐藏重测</div>
+                  </div>
+                </button>
+              </div>
             )}
-            <span>{isBlindActive ? '盲测中' : '盲测'}</span>
-          </button>
+          </div>
 
           <div class="tb-spacer" data-tauri-drag-region />
 

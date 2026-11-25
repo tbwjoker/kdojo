@@ -1,21 +1,28 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   Activity,
   Bookmark,
+  ChevronDown,
+  ChevronUp,
   EyeOff,
   FileBarChart2,
   Flame,
   Lock,
+  Newspaper,
   Play,
   Plus,
+  Search,
   Star,
+  Tag,
   X,
 } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type {
   DayInfo,
   LadderStock,
+  NewsItem,
   SentimentDay,
+  StockPlate,
   WatchlistItem,
 } from '../api/types';
 import type { RightTab } from '../state/types';
@@ -48,11 +55,20 @@ interface RightPanelProps {
   activeName: string;
   /** Strictly the active cursor date (<= replay/blind cursor) */
   cursorDate: string;
+  /** Active cursor HH:MM when in intraday replay or minute blind */
+  cursorTime?: string;
+  asOf?: string;
   /** Date used for Sentiment tab (prev trading day in intraday replay / minute blind test!) */
   sentimentDate: string;
   isIntradaySentimentPrev: boolean;
+  /** True when in replay or blind intraday and cursorTime < 15:00 (post-close attribution hidden) */
+  isCursorUnclosed: boolean;
   isBlindHidden: boolean;
   isReplayOrBlind: boolean;
+  hideThemesInBlind?: boolean;
+  /** Optional current stock's plates (passed from App or resolved via ladder) */
+  activeStockPlates?: StockPlate[];
+  activeStockReason?: string | null;
   watchlist: WatchlistItem[];
   onSelectSymbol: (code: string, name?: string) => void;
   onAddWatchlist: () => void;
@@ -67,10 +83,16 @@ export function RightPanel({
   activeCode,
   activeName,
   cursorDate,
+  cursorTime,
+  asOf,
   sentimentDate,
   isIntradaySentimentPrev,
+  isCursorUnclosed,
   isBlindHidden,
   isReplayOrBlind,
+  hideThemesInBlind = false,
+  activeStockPlates,
+  activeStockReason,
   watchlist,
   onSelectSymbol,
   onAddWatchlist,
@@ -88,7 +110,22 @@ export function RightPanel({
   const [ladderLoading, setLadderLoading] = useState(false);
   const [ladderFilter, setLadderFilter] = useState<'all' | 'limitup' | 'broken'>('all');
 
+  // News telegraph panel state
+  const [newsItems, setNewsItems] = useState<NewsItem[]>([]);
+  const [newsLoading, setNewsLoading] = useState(false);
+  const [newsQuery, setNewsQuery] = useState('');
+  const [expandedNewsIds, setExpandedNewsIds] = useState<Record<string, boolean>>({});
+  const [freshNewsIds, setFreshNewsIds] = useState<Set<string>>(new Set());
+  const seenNewsIdsRef = useRef<Set<string>>(new Set());
+  const newsContextKeyRef = useRef<string>('');
+
   const inWatchlist = watchlist.some((w) => w.code === activeCode);
+
+  // Post-close attribution visibility rules (SPEC v0.4)
+  // - Intraday before 15:00 in replay/blind: today hasn't closed yet -> use previous closed day & never leak today's reason
+  // - Blind test before reveal: reasons hidden; only plates.name allowed (unless hideThemesInBlind)
+  const effectiveLadderDate = isCursorUnclosed ? sentimentDate : cursorDate;
+  const canRevealReasons = !isBlindHidden && !isCursorUnclosed;
 
   useEffect(() => {
     if (!activeCode || !cursorDate) return;
@@ -132,14 +169,15 @@ export function RightPanel({
   }, [sentimentDate]);
 
   useEffect(() => {
-    if (!cursorDate || isBlindHidden) {
+    if (!effectiveLadderDate || isBlindHidden) {
       setLadder([]);
       return;
     }
     let alive = true;
     setLadderLoading(true);
+    setLadder([]);
     backend
-      .getLadder(cursorDate)
+      .getLadder(effectiveLadderDate, canRevealReasons, asOf)
       .then((res) => {
         if (alive) setLadder(res);
       })
@@ -152,7 +190,80 @@ export function RightPanel({
     return () => {
       alive = false;
     };
-  }, [cursorDate, isBlindHidden]);
+  }, [effectiveLadderDate, isBlindHidden, canRevealReasons, asOf]);
+
+  // Compute strict news query window [start, end]
+  const newsWindow = useMemo(() => {
+    if (!cursorDate) return null;
+    if (isReplayOrBlind) {
+      if (cursorTime) {
+        const hhmm = cursorTime.length === 5 ? `${cursorTime}:00` : cursorTime;
+        return {
+          start: `${shiftCalendarDays(cursorDate, -1)} ${hhmm}`,
+          end: `${cursorDate} ${hhmm}`,
+        };
+      }
+      return {
+        start: `${shiftCalendarDays(cursorDate, -1)} 15:00:00`,
+        end: `${cursorDate} 15:00:00`,
+      };
+    }
+    return {
+      start: `${shiftCalendarDays(cursorDate, -1)} 15:00:00`,
+      end: `${cursorDate} 15:30:00`,
+    };
+  }, [cursorDate, cursorTime, isReplayOrBlind]);
+
+  // Fetch news telegraphs whenever active tab is 'news' and cursor/query changes
+  useEffect(() => {
+    if (activeTab !== 'news' || !newsWindow) return;
+    let alive = true;
+    const ctxKey = `${isReplayOrBlind ? 'replay' : 'normal'}:${isBlindHidden ? 'blind' : activeCode}:${newsQuery.trim()}`;
+    const isSameReplayStream =
+      isReplayOrBlind && newsContextKeyRef.current === ctxKey && seenNewsIdsRef.current.size > 0;
+    if (newsContextKeyRef.current !== ctxKey) {
+      seenNewsIdsRef.current = new Set();
+      newsContextKeyRef.current = ctxKey;
+    }
+
+    setNewsLoading(true);
+    backend
+      .getNews({
+        start: newsWindow.start,
+        end: newsWindow.end,
+        limit: 80,
+        query: newsQuery.trim() || undefined,
+      })
+      .then((res) => {
+        if (!alive) return;
+        // Strict client-side guard: never show items after cursor moment
+        const strict = res.filter((it) => it.time <= newsWindow.end);
+        const newlyAdded = new Set<string>();
+        if (isSameReplayStream) {
+          for (const it of strict) {
+            const key = String(it.id);
+            if (!seenNewsIdsRef.current.has(key)) {
+              newlyAdded.add(key);
+            }
+          }
+        }
+        for (const it of strict) {
+          seenNewsIdsRef.current.add(String(it.id));
+        }
+        setFreshNewsIds(newlyAdded);
+        setNewsItems(strict);
+      })
+      .catch(() => {
+        if (alive) setNewsItems([]);
+      })
+      .finally(() => {
+        if (alive) setNewsLoading(false);
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, newsWindow, newsQuery, isReplayOrBlind, isBlindHidden, activeCode]);
 
   const recent20 = sentSeries.slice(-20);
   const curSent = recent20.length > 0 ? recent20[recent20.length - 1] : null;
@@ -165,10 +276,32 @@ export function RightPanel({
     return true;
   });
 
+  // Resolve current stock's plates either from prop or from ladder match
+  const currentLadderEntry = useMemo(
+    () => ladder.find((l) => l.code === activeCode) ?? null,
+    [ladder, activeCode]
+  );
+  const infoPlates = activeStockPlates ?? currentLadderEntry?.plates ?? [];
+  const infoReason = canRevealReasons
+    ? activeStockReason ?? currentLadderEntry?.reason ?? null
+    : null;
+
   const isTabBusy =
     (activeTab === 'info' && infoLoading) ||
     (activeTab === 'sentiment' && sentLoading) ||
-    (activeTab === 'ladder' && ladderLoading);
+    (activeTab === 'ladder' && ladderLoading) ||
+    (activeTab === 'news' && newsLoading);
+
+  const formatNewsTimeLabel = (timeStr: string): string => {
+    const itemDate = timeStr.slice(0, 10);
+    const hhmm = timeStr.slice(11, 16);
+    if (isBlindHidden) {
+      if (itemDate === cursorDate) return `当日 ${hhmm}`;
+      return `前日 ${hhmm}`;
+    }
+    if (itemDate === cursorDate) return hhmm;
+    return `${timeStr.slice(5, 10)} ${hhmm}`;
+  };
 
   return (
     <aside class="right-panel" aria-label="右侧信息面板" data-tour="right-panel">
@@ -179,6 +312,7 @@ export function RightPanel({
             ['info', '详情'],
             ['sentiment', '情绪'],
             ['ladder', '梯队'],
+            ['news', '快讯'],
           ] as const
         ).map(([k, lbl]) => (
           <button
@@ -186,6 +320,7 @@ export function RightPanel({
             type="button"
             role="tab"
             aria-selected={activeTab === k}
+            data-testid={`right-tab-${k}`}
             class={`panel-tab ${activeTab === k ? 'active' : ''}`}
             onClick={() => onChangeTab(k)}
           >
@@ -303,7 +438,11 @@ export function RightPanel({
               <div>
                 <div class="panel-section-title">
                   {isBlindHidden ? '盲测标的 ******' : activeName}{' '}
-                  {!isBlindHidden && <span class="text-muted mono" style={{ fontSize: '11px', fontWeight: 500 }}>{activeCode}</span>}
+                  {!isBlindHidden && (
+                    <span class="text-muted mono" style={{ fontSize: '11px', fontWeight: 500 }}>
+                      {activeCode}
+                    </span>
+                  )}
                 </div>
                 <div class="panel-section-sub num">
                   {isBlindHidden ? '光标日详情（日期已隐藏）' : `光标日 ${cursorDate || '--'}`}
@@ -321,6 +460,59 @@ export function RightPanel({
                 </div>
               )}
             </div>
+
+            {/* Theme / Plates card (honors hideThemesInBlind & post-close reason visibility) */}
+            {isBlindHidden && hideThemesInBlind ? (
+              <div class="info-callout" data-testid="blind-themes-hidden-note">
+                <EyeOff size={13} strokeWidth={1.8} />
+                <span>已开启「隐藏题材（进阶）」，题材标签将在揭晓后显示</span>
+              </div>
+            ) : (
+              infoPlates.length > 0 && (
+                <div class="kv-card" data-testid="info-themes-card">
+                  <div
+                    class="kv-label"
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                      <Tag size={11} strokeWidth={1.8} />
+                      所属题材
+                    </span>
+                    {!canRevealReasons && (
+                      <span class="text-muted" style={{ fontSize: '10px' }}>
+                        {isBlindHidden ? '揭晓后看归因' : '收盘后看归因'}
+                      </span>
+                    )}
+                  </div>
+                  <div class="theme-pills-wrap" style={{ marginTop: '5px' }}>
+                    {infoPlates.map((pl) => {
+                      const tipTxt = canRevealReasons
+                        ? pl.reason || infoReason || ''
+                        : isBlindHidden
+                        ? '盲测揭晓后显示题材归因'
+                        : '光标日收盘后显示题材归因';
+                      return (
+                        <span
+                          key={pl.name}
+                          class="theme-pill"
+                          {...(tipTxt ? tip(tipTxt, undefined, 'top') : {})}
+                        >
+                          {pl.name}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  {canRevealReasons && infoReason && (
+                    <div
+                      class="text-secondary"
+                      style={{ fontSize: '11px', marginTop: '6px', lineHeight: 1.45 }}
+                    >
+                      {infoReason}
+                    </div>
+                  )}
+                </div>
+              )
+            )}
 
             {infoLoading && !dayInfo ? (
               <SkeletonCardGrid count={10} />
@@ -565,17 +757,26 @@ export function RightPanel({
           </>
         )}
 
-        {/* ========== TAB 4: LADDER ========== */}
+        {/* ========== TAB 4: LADDER (with Themes Tags & Hover Reason) ========== */}
         {activeTab === 'ladder' && (
           <>
             <div class="panel-section-head">
               <div>
                 <div class="panel-section-title">连板 / 涨停梯队</div>
                 <div class="panel-section-sub num">
-                  {isBlindHidden ? '盲测中已隐藏' : `${cursorDate || '--'} · 点击个股切换主图`}
+                  {isBlindHidden
+                    ? '盲测中已隐藏'
+                    : isCursorUnclosed
+                    ? `盘中参考昨日 ${effectiveLadderDate || '--'}（未收盘不显归因）`
+                    : `${effectiveLadderDate || '--'} · 悬停题材看原因`}
                 </div>
               </div>
-              {!isBlindHidden && <span class="badge badge-muted num">{ladder.length} 只</span>}
+              {!isBlindHidden && (
+                <div style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
+                  {isCursorUnclosed && <span class="badge badge-warn">盘中仅昨日</span>}
+                  <span class="badge badge-muted num">{ladder.length} 只</span>
+                </div>
+              )}
             </div>
 
             {isBlindHidden ? (
@@ -621,7 +822,7 @@ export function RightPanel({
                   <table class="data-table">
                     <thead>
                       <tr>
-                        <th>股票</th>
+                        <th>股票 / 题材</th>
                         <th>板</th>
                         <th class="td-right">涨幅</th>
                         <th class="td-right">成交/换手</th>
@@ -638,13 +839,37 @@ export function RightPanel({
                             }
                           }}
                         >
-                          <td>
-                            <div style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
+                          <td style={{ whiteSpace: 'normal' }}>
+                            <div
+                              style={{ fontWeight: 600, color: 'var(--text-bright)' }}
+                              {...(canRevealReasons && s.reason
+                                ? tip(`涨停原因：${s.reason}`, undefined, 'top')
+                                : {})}
+                            >
                               {s.name}
                             </div>
                             <div class="text-muted mono" style={{ fontSize: '10px' }}>
                               {s.code.slice(0, 6)} · {formatMv(s.circMv)}
                             </div>
+                            {s.plates && s.plates.length > 0 && (
+                              <div class="theme-pills-wrap" style={{ marginTop: '3px' }}>
+                                {s.plates.slice(0, 2).map((pl) => {
+                                  const reasonTip = canRevealReasons
+                                    ? pl.reason || s.reason || ''
+                                    : '';
+                                  return (
+                                    <span
+                                      key={pl.name}
+                                      class="theme-pill theme-pill-xs"
+                                      onClick={(e) => e.stopPropagation()}
+                                      {...(reasonTip ? tip(`${pl.name}：${reasonTip}`, undefined, 'top') : {})}
+                                    >
+                                      {pl.name}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </td>
                           <td>
                             {s.broken ? (
@@ -669,7 +894,7 @@ export function RightPanel({
                               }}
                             >
                               <span class="text-muted" style={{ fontSize: '10px' }}>
-                                换{s.turnover.toFixed(1)}%
+                                换{s.turnover === null ? '—' : `${s.turnover.toFixed(1)}%`}
                               </span>
                               {!isReplayOrBlind && (
                                 <button
@@ -684,7 +909,7 @@ export function RightPanel({
                                   }}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onOpenMinuteReplayFromLadder(s.code, s.name, cursorDate);
+                                    onOpenMinuteReplayFromLadder(s.code, s.name, effectiveLadderDate);
                                   }}
                                   {...tip('开启该股当日分时回放')}
                                 >
@@ -700,6 +925,98 @@ export function RightPanel({
                   </table>
                 )}
               </>
+            )}
+          </>
+        )}
+
+        {/* ========== TAB 5: LIVE NEWS TELEGRAPH ========== */}
+        {activeTab === 'news' && (
+          <>
+            <div class="panel-section-head">
+              <div>
+                <div class="panel-section-title">财联社快讯</div>
+                <div class="panel-section-sub num" data-testid="news-panel-window">
+                  {isReplayOrBlind
+                    ? isBlindHidden
+                      ? `光标前 24h${cursorTime ? ` (截至 ${cursorTime})` : ''}`
+                      : `截至 ${cursorDate}${cursorTime ? ` ${cursorTime}` : ' 15:00'}（前24h）`
+                    : `${cursorDate || '--'} 交易日窗口`}
+                </div>
+              </div>
+              <span class="badge badge-muted num">{newsItems.length} 条</span>
+            </div>
+
+            <div class="input-icon-wrap" style={{ width: '100%' }}>
+              <Search size={12} strokeWidth={1.8} class="input-ic" />
+              <input
+                type="text"
+                class="input input-sm"
+                style={{ width: '100%', paddingRight: newsQuery ? '24px' : undefined }}
+                placeholder="筛选标题或正文关键词..."
+                value={newsQuery}
+                onInput={(e) => setNewsQuery((e.target as HTMLInputElement).value)}
+              />
+              {newsQuery && (
+                <button
+                  type="button"
+                  class="news-search-clear"
+                  onClick={() => setNewsQuery('')}
+                  aria-label="清空搜索"
+                >
+                  <X size={11} strokeWidth={2} />
+                </button>
+              )}
+            </div>
+
+            {newsLoading && newsItems.length === 0 ? (
+              <SkeletonRows rows={6} />
+            ) : newsItems.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<Newspaper size={18} strokeWidth={1.6} />}
+                title={newsQuery.trim() ? '无匹配快讯' : '该日期未导入新闻'}
+                description={
+                  newsQuery.trim()
+                    ? '当前关键词未命中电报内容，可清空后查看全部'
+                    : '该交易日窗口内暂无财联社电报数据（可选 extras/cls_telegraph.parquet）'
+                }
+                actionLabel={newsQuery.trim() ? '清空关键词' : undefined}
+                onAction={newsQuery.trim() ? () => setNewsQuery('') : undefined}
+              />
+            ) : (
+              <div class="news-feed-list" data-testid="news-feed-list">
+                {newsItems.map((it) => {
+                  const idKey = String(it.id);
+                  const expanded = Boolean(expandedNewsIds[idKey]);
+                  const isFresh = freshNewsIds.has(idKey);
+                  return (
+                    <div
+                      key={idKey}
+                      class={`news-feed-card ${isFresh ? 'news-item-enter' : ''} ${
+                        expanded ? 'expanded' : ''
+                      }`}
+                      onClick={() =>
+                        setExpandedNewsIds((prev) => ({ ...prev, [idKey]: !prev[idKey] }))
+                      }
+                    >
+                      <div class="news-feed-meta">
+                        <span class="mono text-muted" style={{ fontSize: '10.5px' }}>
+                          {formatNewsTimeLabel(it.time)}
+                        </span>
+                        {it.level === 'A' && <span class="badge badge-up">加红</span>}
+                        {it.level === 'B' && <span class="badge badge-warn">重点</span>}
+                        <span class="news-expand-ic text-muted">
+                          {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                        </span>
+                      </div>
+                      <div class="news-feed-title">{it.title}</div>
+                      {expanded && it.content && (
+                        <div class="news-feed-content">{it.content}</div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </>
         )}

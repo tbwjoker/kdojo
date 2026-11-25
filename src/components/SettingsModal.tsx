@@ -2,24 +2,30 @@ import { useEffect, useState } from 'preact/hooks';
 import {
   AlertCircle,
   BookOpen,
+  Bot,
   CheckCircle2,
   Compass,
   Database,
   FolderOpen,
+  KeyRound,
   Keyboard,
   Loader2,
   Moon,
   Settings as SettingsIcon,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type { MetaInfo, Settings, ThemeMode } from '../api/types';
+import { ToggleSwitch } from './UiPrimitives';
 
 interface SettingsModalProps {
   open: boolean;
   settings: Settings;
   meta: MetaInfo | null;
+  coachHasKey: boolean;
+  onCoachHasKeyChange: (hasKey: boolean) => void;
   onUpdateSettings: (next: Settings) => void;
   onOpenWizard: () => void;
   onReplayTour: () => void;
@@ -43,6 +49,8 @@ export function SettingsModal({
   open,
   settings,
   meta,
+  coachHasKey,
+  onCoachHasKeyChange,
   onUpdateSettings,
   onOpenWizard,
   onReplayTour,
@@ -54,15 +62,81 @@ export function SettingsModal({
   const [err, setErr] = useState<string | null>(null);
   const [okMsg, setOkMsg] = useState<string | null>(null);
 
+  // AI Coach settings state (API key input is NEVER persisted and cleared immediately upon submit)
+  const [coachEnabled, setCoachEnabled] = useState(Boolean(settings.coach?.enabled));
+  const [coachBaseUrl, setCoachBaseUrl] = useState(
+    settings.coach?.baseUrl ?? 'https://api.openai.com/v1'
+  );
+  const [coachModel, setCoachModel] = useState(settings.coach?.model ?? 'gpt-4o-mini');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [coachSaving, setCoachSaving] = useState(false);
+  const [keySaving, setKeySaving] = useState(false);
+  const [coachMsg, setCoachMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
   useEffect(() => {
     if (open) {
       setDirInput(settings.dataDir ?? '');
       setErr(null);
       setOkMsg(null);
+      setCoachEnabled(Boolean(settings.coach?.enabled));
+      setCoachBaseUrl(settings.coach?.baseUrl ?? 'https://api.openai.com/v1');
+      setCoachModel(settings.coach?.model ?? 'gpt-4o-mini');
+      setApiKeyInput('');
+      setCoachMsg(null);
+      backend
+        .coachHasKey()
+        .then((has) => onCoachHasKeyChange(has))
+        .catch(() => {});
     }
-  }, [open, settings.dataDir]);
+  }, [open, settings.dataDir, settings.coach?.enabled, settings.coach?.baseUrl, settings.coach?.model]);
 
   if (!open) return null;
+
+  const saveCoachConfig = async (overrideEnabled?: boolean) => {
+    const enabledVal = overrideEnabled ?? coachEnabled;
+    setCoachSaving(true);
+    setCoachMsg(null);
+    try {
+      const next = await backend.setSettings({
+        coach: {
+          enabled: enabledVal,
+          baseUrl: coachBaseUrl.trim() || 'https://api.openai.com/v1',
+          model: coachModel.trim() || 'gpt-4o-mini',
+        },
+      });
+      onUpdateSettings(next);
+      setCoachMsg({ kind: 'ok', text: 'AI 教练参数已保存' });
+    } catch (e) {
+      setCoachMsg({ kind: 'err', text: e instanceof Error ? e.message : '保存 AI 教练设置失败' });
+    } finally {
+      setCoachSaving(false);
+    }
+  };
+
+  const submitApiKey = async () => {
+    const rawKey = apiKeyInput.trim();
+    // SECURITY: Clear input state immediately upon submission; never retain key in frontend
+    setApiKeyInput('');
+    if (!rawKey) {
+      setCoachMsg({ kind: 'err', text: '请输入有效的 API Key' });
+      return;
+    }
+    setKeySaving(true);
+    setCoachMsg(null);
+    try {
+      await backend.coachSetKey(rawKey);
+      const has = await backend.coachHasKey();
+      onCoachHasKeyChange(has);
+      setCoachMsg({
+        kind: 'ok',
+        text: has ? 'API Key 已安全保存至系统钥匙串（前端不留存）' : '已更新 API Key 状态',
+      });
+    } catch (e) {
+      setCoachMsg({ kind: 'err', text: e instanceof Error ? e.message : '保存 API Key 失败' });
+    } finally {
+      setKeySaving(false);
+    }
+  };
 
   const applyTheme = async (theme: ThemeMode) => {
     setErr(null);
@@ -182,6 +256,17 @@ export function SettingsModal({
                   分钟 {meta.minuteRange ? `${meta.minuteRange[0]} ~ ${meta.minuteRange[1]}` : '未配置'}
                 </span>
                 <span class="badge badge-muted">标的 {meta.symbolCount} 只</span>
+                {meta.extras && (
+                  <>
+                    <span class={`badge ${meta.extras.themes ? 'badge-accent' : 'badge-muted'}`}>
+                      题材 {meta.extras.themes ? `${meta.extras.themes.start} ~ ${meta.extras.themes.end}` : '未导入'}
+                    </span>
+                    <span class={`badge ${meta.extras.news ? 'badge-accent' : 'badge-muted'}`}>
+                      新闻 {meta.extras.news ? `${meta.extras.news.days} 天` : '未导入'}
+                    </span>
+                    {meta.extras.error && <span class="text-warn">{meta.extras.error}</span>}
+                  </>
+                )}
               </div>
             )}
 
@@ -233,6 +318,146 @@ export function SettingsModal({
                 <span class="text-muted" style={{ fontSize: '11.5px' }}>A 股专业标准配色</span>
               </div>
             </div>
+          </div>
+
+          {/* AI Review Coach */}
+          <div
+            class="kv-card"
+            style={{ display: 'flex', flexDirection: 'column', gap: '10px', padding: '12px' }}
+            data-testid="settings-coach-section"
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+              <div>
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '12.5px',
+                    fontWeight: 650,
+                    color: 'var(--text-bright)',
+                  }}
+                >
+                  <Bot size={14} strokeWidth={1.8} class="text-accent" />
+                  AI 复盘教练
+                  {coachHasKey ? (
+                    <span class="badge badge-down" data-testid="coach-key-status">
+                      <ShieldCheck size={10} strokeWidth={2.2} />
+                      已保存
+                    </span>
+                  ) : (
+                    <span class="badge badge-muted" data-testid="coach-key-status">
+                      未设置 Key
+                    </span>
+                  )}
+                </div>
+                <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                  兼容 OpenAI Chat Completions 协议，逐条点评推理过程；API Key 仅存于 macOS 钥匙串
+                </div>
+              </div>
+
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                <span class="text-secondary" style={{ fontSize: '11.5px' }}>
+                  {coachEnabled ? '已启用' : '未启用'}
+                </span>
+                <ToggleSwitch
+                  checked={coachEnabled}
+                  ariaLabel="启用 AI 复盘教练"
+                  onChange={(next) => {
+                    setCoachEnabled(next);
+                    void saveCoachConfig(next);
+                  }}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr auto', gap: '6px', alignItems: 'end' }}>
+              <div>
+                <div class="kv-label" style={{ marginBottom: '4px' }}>Base URL</div>
+                <input
+                  type="text"
+                  class="input mono"
+                  style={{ width: '100%' }}
+                  data-testid="coach-baseurl-input"
+                  placeholder="https://api.openai.com/v1"
+                  value={coachBaseUrl}
+                  onInput={(e) => setCoachBaseUrl((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div>
+                <div class="kv-label" style={{ marginBottom: '4px' }}>模型名称</div>
+                <input
+                  type="text"
+                  class="input mono"
+                  style={{ width: '100%' }}
+                  data-testid="coach-model-input"
+                  placeholder="gpt-4o-mini / deepseek-chat"
+                  value={coachModel}
+                  onInput={(e) => setCoachModel((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <button
+                type="button"
+                class="btn btn-primary"
+                data-testid="coach-save-config-btn"
+                disabled={coachSaving}
+                onClick={() => void saveCoachConfig()}
+              >
+                {coachSaving && <Loader2 size={12} strokeWidth={2} class="kd-spin" />}
+                <span>保存配置</span>
+              </button>
+            </div>
+
+            <div>
+              <div class="kv-label" style={{ marginBottom: '4px' }}>
+                API Key（提交后立即清空，前端任何地方不保存）
+              </div>
+              <div style={{ display: 'flex', gap: '6px' }}>
+                <div class="input-icon-wrap" style={{ flex: 1 }}>
+                  <KeyRound size={12} strokeWidth={1.8} class="input-ic" />
+                  <input
+                    type="password"
+                    class="input mono"
+                    style={{ width: '100%' }}
+                    data-testid="coach-apikey-input"
+                    autoComplete="off"
+                    placeholder={coachHasKey ? '已保存（输入新 Key 可覆盖）' : 'sk-...'}
+                    value={apiKeyInput}
+                    onInput={(e) => setApiKeyInput((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void submitApiKey();
+                      }
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  class="btn"
+                  data-testid="coach-save-key-btn"
+                  disabled={keySaving || !apiKeyInput.trim()}
+                  onClick={() => void submitApiKey()}
+                >
+                  {keySaving && <Loader2 size={12} strokeWidth={2} class="kd-spin" />}
+                  <span>保存 Key</span>
+                </button>
+              </div>
+            </div>
+
+            {coachMsg && (
+              <div
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px' }}
+                class={coachMsg.kind === 'ok' ? 'text-down' : 'text-up'}
+              >
+                {coachMsg.kind === 'ok' ? (
+                  <CheckCircle2 size={13} strokeWidth={1.8} />
+                ) : (
+                  <AlertCircle size={13} strokeWidth={1.8} />
+                )}
+                <span>{coachMsg.text}</span>
+              </div>
+            )}
           </div>
 
           {/* Onboarding & Guide */}

@@ -3,6 +3,7 @@ import { Marked } from 'marked';
 import {
   AlertTriangle,
   Award,
+  BookMarked,
   BookOpen,
   Calendar,
   Check,
@@ -13,6 +14,7 @@ import {
   Eye,
   Flame,
   GraduationCap,
+  Newspaper,
   PenLine,
   Play,
   RefreshCw,
@@ -35,7 +37,9 @@ import type {
   StockRole,
   ThemeMode,
   TrainingData,
+  UpColorMode,
 } from '../api/types';
+import { NewsQuizPanel } from '../components/NewsQuizPanel';
 import {
   ConfidenceCompareChart,
   MonthlyAccuracyChart,
@@ -151,9 +155,9 @@ interface RecommendedLeader {
   board: number;
   peakDate: string;
   dayBeforeFirstBoard: string;
-  amount: number;
-  turnover: number;
-  pctChg: number;
+  amount: number | null;
+  turnover: number | null;
+  pctChg: number | null;
 }
 
 interface PracticeState {
@@ -164,12 +168,20 @@ interface PracticeState {
   revealed: boolean;
 }
 
+export type TrainingStageKey = 1 | 2 | 'news' | 3 | 4;
+
 interface TrainingPageProps {
   meta: MetaInfo | null;
+  asOf?: string;
   theme: ThemeMode;
+  upColor: UpColorMode;
   cursorDate: string;
   isReplayActive: boolean;
   journalEntries: JournalEntry[];
+  coachReady: boolean;
+  dueMistakeCount?: number;
+  focusStage?: TrainingStageKey | null;
+  onFocusStageHandled?: () => void;
   onStartTrainingBlind: (opts: {
     mode: QuizMode;
     pool: QuizPool;
@@ -180,6 +192,9 @@ interface TrainingPageProps {
   onOpenSentimentDate: (date?: string) => void;
   onOpenManualJournalWithRole: (role?: StockRole) => void;
   onSelectJournalEntry: (entry: JournalEntry) => void;
+  onOpenSettings: () => void;
+  onOpenMistakeBook: () => void;
+  onJournalUpdated: () => void;
   onToast: (text: string, type?: 'info' | 'success' | 'error' | 'warn') => void;
 }
 
@@ -240,22 +255,38 @@ function computeLeaderMarkingDays(entries: JournalEntry[]): { totalDays: number;
 
 export function TrainingPage({
   meta,
+  asOf,
   theme,
+  upColor,
   cursorDate,
   isReplayActive,
   journalEntries,
+  coachReady,
+  dueMistakeCount = 0,
+  focusStage,
+  onFocusStageHandled,
   onStartTrainingBlind,
   onStartLeaderReplay,
   onOpenSentimentDate,
   onOpenManualJournalWithRole,
   onSelectJournalEntry,
+  onOpenSettings,
+  onOpenMistakeBook,
+  onJournalUpdated,
   onToast,
 }: TrainingPageProps) {
   const doc = useMemo(() => parseTrainingDoc(trainingMarkdownRaw), []);
 
   const [loading, setLoading] = useState(true);
-  const [activeStage, setActiveStage] = useState<1 | 2 | 3 | 4>(1);
+  const [activeStage, setActiveStage] = useState<TrainingStageKey>(focusStage ?? 1);
   const [trainingData, setTrainingData] = useState<TrainingData>({});
+
+  useEffect(() => {
+    if (focusStage) {
+      setActiveStage(focusStage);
+      onFocusStageHandled?.();
+    }
+  }, [focusStage, onFocusStageHandled]);
 
   // Sentiment & checkins (Stage 1 & Stage 2 leader discovery)
   const [sentimentSeries, setSentimentSeries] = useState<SentimentDay[]>([]);
@@ -344,7 +375,7 @@ export function TrainingPage({
       .then(([td, sent, chk, stAll, st3, st4]) => {
         if (!alive) return;
         setTrainingData(td);
-        if (td.activeStage && [1, 2, 3, 4].includes(td.activeStage)) {
+        if (!focusStage && td.activeStage && [1, 2, 3, 4].includes(td.activeStage)) {
           setActiveStage(td.activeStage);
         }
         setSentimentSeries(sent);
@@ -395,7 +426,7 @@ export function TrainingPage({
     Promise.all(
       pickedPeakDates.map(async (p) => {
         try {
-          const list = await backend.getLadder(p.date);
+          const list = await backend.getLadder(p.date, false, asOf);
           return { peakDate: p.date, peakIdx: p.idx, list };
         } catch {
           return { peakDate: p.date, peakIdx: p.idx, list: [] as Awaited<ReturnType<typeof backend.getLadder>> };
@@ -408,7 +439,7 @@ export function TrainingPage({
         for (const r of results) {
           const top = r.list
             .filter((s) => s.isLimitUp && s.board >= 2)
-            .sort((a, b) => b.board - a.board || b.amount - a.amount)
+            .sort((a, b) => b.board - a.board || (b.amount ?? 0) - (a.amount ?? 0))
             .slice(0, 3);
           for (const s of top) {
             const firstBeforeIdx = Math.max(0, r.peakIdx - s.board);
@@ -440,7 +471,7 @@ export function TrainingPage({
     return () => {
       alive = false;
     };
-  }, [sentimentSeries]);
+  }, [sentimentSeries, asOf]);
 
   // ========== Stage 1 Computed Values ==========
   const latestSentiment = sentimentSeries.length > 0 ? sentimentSeries[sentimentSeries.length - 1] : null;
@@ -672,10 +703,17 @@ export function TrainingPage({
   ];
   const passedCount = stageSummary.filter((s) => s.passed).length;
 
-  const handleSelectStage = (stage: 1 | 2 | 3 | 4) => {
+  const handleSelectStage = (stage: TrainingStageKey) => {
     setActiveStage(stage);
-    void saveTraining({ ...trainingData, activeStage: stage });
+    if (typeof stage === 'number') {
+      void saveTraining({ ...trainingData, activeStage: stage });
+    }
   };
+
+  const newsQuizCount = useMemo(
+    () => journalEntries.filter((e) => e.mode === 'news').length,
+    [journalEntries]
+  );
 
   // Stage 1 practice window data
   const practicePre20 = useMemo(() => {
@@ -710,6 +748,18 @@ export function TrainingPage({
           <button
             type="button"
             class="btn btn-sm"
+            data-testid="training-open-mistakes-btn"
+            onClick={onOpenMistakeBook}
+          >
+            <BookMarked size={12} strokeWidth={1.8} class="text-warn" />
+            <span>错题本</span>
+            {dueMistakeCount > 0 && (
+              <span class="badge badge-up num">{dueMistakeCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
             onClick={() => void refreshStatsAndCheckins()}
           >
             <RefreshCw size={12} strokeWidth={1.8} />
@@ -739,30 +789,56 @@ export function TrainingPage({
               </div>
             </div>
 
-            <div class="stage-stepper" role="tablist" aria-label="训练阶段步进条">
-              {stageSummary.map((st, idx) => {
-                const isActive = activeStage === st.num;
+            <div class="stage-stepper stage-stepper-5" role="tablist" aria-label="训练阶段步进条">
+              {[
+                ...stageSummary.slice(0, 2).map((st) => ({
+                  key: st.num as TrainingStageKey,
+                  label: `阶段 ${st.num} · ${st.shortTitle}`,
+                  sub: st.progress,
+                  passed: st.passed,
+                  isSpecial: false,
+                  circle: st.passed ? <Check size={13} strokeWidth={2.5} /> : st.num,
+                })),
+                {
+                  key: 'news' as TrainingStageKey,
+                  label: '专项 · 新闻辨析',
+                  sub: `已练 ${newsQuizCount} 题`,
+                  passed: false,
+                  isSpecial: true,
+                  circle: <Newspaper size={12} strokeWidth={2.2} />,
+                },
+                ...stageSummary.slice(2).map((st) => ({
+                  key: st.num as TrainingStageKey,
+                  label: `阶段 ${st.num} · ${st.shortTitle}`,
+                  sub: st.progress,
+                  passed: st.passed,
+                  isSpecial: false,
+                  circle: st.passed ? <Check size={13} strokeWidth={2.5} /> : st.num,
+                })),
+              ].map((st, idx) => {
+                const isActive = activeStage === st.key;
                 return (
                   <button
-                    key={st.num}
+                    key={String(st.key)}
                     type="button"
                     role="tab"
                     aria-selected={isActive}
-                    data-testid={`stage-step-${st.num}`}
-                    class={`stage-step-btn ${isActive ? 'active' : ''} ${st.passed ? 'passed' : ''}`}
-                    onClick={() => handleSelectStage(st.num)}
+                    data-testid={`stage-step-${st.key}`}
+                    class={`stage-step-btn ${isActive ? 'active' : ''} ${st.passed ? 'passed' : ''} ${
+                      st.isSpecial ? 'special' : ''
+                    }`}
+                    onClick={() => handleSelectStage(st.key)}
                   >
-                    <span class="stage-step-circle num">
-                      {st.passed ? <Check size={13} strokeWidth={2.5} /> : st.num}
-                    </span>
+                    <span class="stage-step-circle num">{st.circle}</span>
                     <div class="stage-step-meta">
                       <div class="stage-step-title">
-                        <span>阶段 {st.num} · {st.shortTitle}</span>
+                        <span>{st.label}</span>
                         {st.passed && <span class="badge badge-up">过关</span>}
+                        {st.isSpecial && <span class="badge badge-accent">专项</span>}
                       </div>
-                      <div class="stage-step-sub num">{st.progress}</div>
+                      <div class="stage-step-sub num">{st.sub}</div>
                     </div>
-                    {idx < 3 && <span class="stage-step-connector" aria-hidden="true" />}
+                    {idx < 4 && <span class="stage-step-connector" aria-hidden="true" />}
                   </button>
                 );
               })}
@@ -1288,7 +1364,7 @@ export function TrainingPage({
                                 <td class="td-right num">
                                   <div>{formatAmount(ld.amount)}</div>
                                   <div class="text-muted" style={{ fontSize: '10px' }}>
-                                    换 {ld.turnover.toFixed(1)}%
+                                    换 {ld.turnover === null ? '—' : `${ld.turnover.toFixed(1)}%`}
                                   </div>
                                 </td>
                                 <td class="td-right">
@@ -1311,7 +1387,39 @@ export function TrainingPage({
                   )}
                 </div>
               </div>
+
+              {/* Bridge card after Stage 2 leading to Special Module: News Discrimination */}
+              <div class="info-callout" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  <Newspaper size={14} strokeWidth={1.8} />
+                  <span>
+                    <strong>专项训练推荐：</strong>认清龙头后，练习从同期 10 条真实快讯中筛选出真正驱动涨跌的催化消息。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  onClick={() => handleSelectStage('news')}
+                >
+                  <Newspaper size={12} strokeWidth={1.8} />
+                  进入新闻辨析训练
+                </button>
+              </div>
             </section>
+          )}
+
+          {/* ==================== SPECIAL MODULE: 新闻辨析训练 ==================== */}
+          {activeStage === 'news' && (
+            <NewsQuizPanel
+              meta={meta}
+              theme={theme}
+              upColor={upColor}
+              coachReady={coachReady}
+              journalEntries={journalEntries}
+              onOpenSettings={onOpenSettings}
+              onJournalUpdated={onJournalUpdated}
+              onToast={onToast}
+            />
           )}
 
           {/* ==================== STAGE 3: 日线盲测 ==================== */}

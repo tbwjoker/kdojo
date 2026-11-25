@@ -200,6 +200,7 @@ export const MODE_LABELS: Record<JournalMode, string> = {
   daily: '日线盲测',
   minute: '分时盲测',
   free: '自由回放',
+  news: '新闻辨析',
 };
 
 export const ACTION_LABELS: Record<JournalAction, string> = {

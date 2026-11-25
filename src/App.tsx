@@ -11,10 +11,12 @@ import type {
   JournalEntry,
   JournalStats,
   MetaInfo,
+  MistakeEntry,
   QuizMode,
   QuizPool,
   SentimentPhase,
   Settings,
+  StockPlate,
   StockRole,
   SymbolItem,
   WatchlistItem,
@@ -41,8 +43,8 @@ import { TooltipHost } from './components/Tooltip';
 import { TopToolbar } from './components/TopToolbar';
 import { GuidePage } from './pages/GuidePage';
 import { SentimentPage } from './pages/SentimentPage';
-import { StatsPage } from './pages/StatsPage';
-import { TrainingPage } from './pages/TrainingPage';
+import { StatsPage, type StatsSubTab } from './pages/StatsPage';
+import { TrainingPage, type TrainingStageKey } from './pages/TrainingPage';
 import type {
   AppView,
   BlindSession,
@@ -121,6 +123,7 @@ export default function App() {
     dataDir: null,
     theme: 'dark',
     upColor: 'red',
+    coach: { enabled: false, baseUrl: '', model: '' },
   });
   const [meta, setMeta] = useState<MetaInfo | null>(null);
   const [forceWizard, setForceWizard] = useState(false);
@@ -166,6 +169,14 @@ export default function App() {
   const [manualJournalOpen, setManualJournalOpen] = useState(false);
   const [manualJournalInitialRole, setManualJournalInitialRole] = useState<StockRole | undefined>(undefined);
   const [sentimentFocusDate, setSentimentFocusDate] = useState<string | null>(null);
+  const [trainingFocusStage, setTrainingFocusStage] = useState<TrainingStageKey | null>(null);
+  const [statsFocusSubTab, setStatsFocusSubTab] = useState<StatsSubTab | null>(null);
+  const [coachHasKey, setCoachHasKey] = useState(false);
+  const [dueMistakeCount, setDueMistakeCount] = useState(0);
+  const [mistakeRefreshNonce, setMistakeRefreshNonce] = useState(0);
+  const [coachHistoryRefreshNonce, setCoachHistoryRefreshNonce] = useState(0);
+  const [blindStockPlates, setBlindStockPlates] = useState<StockPlate[]>([]);
+  const [blindStockReason, setBlindStockReason] = useState<string | null>(null);
   const [blindLaunchOpen, setBlindLaunchOpen] = useState(false);
   const [blindLaunchLoading, setBlindLaunchLoading] = useState(false);
   const [blindRevealOpen, setBlindRevealOpen] = useState(false);
@@ -181,7 +192,8 @@ export default function App() {
     end?: string;
     maxSteps: number;
     tags?: string[];
-  }>({ mode: 'daily', pool: 'all', maxSteps: 20 });
+    hideThemes?: boolean;
+  }>({ mode: 'daily', pool: 'all', maxSteps: 20, hideThemes: false });
 
   // Bar Replay & Blind Test sessions
   const [replay, setReplay] = useState<ReplaySession | null>(null);
@@ -234,16 +246,20 @@ export default function App() {
   const loadWorkspaceData = useCallback(async () => {
     setJournalLoading(true);
     try {
-      const [m, wl, jl, js] = await Promise.all([
+      const [m, wl, jl, js, dueM, hasKey] = await Promise.all([
         backend.getMeta(),
         backend.watchlistGet().catch(() => [] as WatchlistItem[]),
         backend.journalList(5000).catch(() => [] as JournalEntry[]),
         backend.journalStats().catch(() => null),
+        backend.mistakesList(true).catch(() => [] as MistakeEntry[]),
+        backend.coachHasKey().catch(() => false),
       ]);
       setMeta(m);
       setWatchlist(wl);
       setJournalEntries(jl);
       setJournalStats(js);
+      setDueMistakeCount(dueM.length);
+      setCoachHasKey(hasKey);
       // Sync initial pane-0 to first watchlist item if available
       if (wl.length > 0) {
         setPanes((prev) =>
@@ -262,9 +278,15 @@ export default function App() {
   const refreshJournal = useCallback(async () => {
     setJournalLoading(true);
     try {
-      const [jl, js] = await Promise.all([backend.journalList(5000), backend.journalStats()]);
+      const [jl, js, dueM] = await Promise.all([
+        backend.journalList(5000),
+        backend.journalStats(),
+        backend.mistakesList(true).catch(() => [] as MistakeEntry[]),
+      ]);
       setJournalEntries(jl);
       setJournalStats(js);
+      setDueMistakeCount(dueM.length);
+      setMistakeRefreshNonce((n) => n + 1);
     } catch {
       // ignore
     } finally {
@@ -382,7 +404,71 @@ export default function App() {
     ? prevTradingDayCache[cursorDate] ?? shiftCalendarDays(cursorDate || '2025-01-02', -1)
     : cursorDate;
 
+  const cursorTime = blind
+    ? blind.cursorTime
+    : replay && replay.phase === 'active'
+    ? replay.cursorTime
+    : undefined;
+
+  const cursorClock = cursorTime ?? '15:00';
+  const asOf = (blind || replay?.phase === 'active') && cursorDate
+    ? `${cursorDate} ${cursorClock.length === 5 ? `${cursorClock}:00` : cursorClock}`
+    : undefined;
+
+  const isCursorUnclosed = Boolean(
+    (replay?.phase === 'active' &&
+      isIntradayPeriod(replay.period) &&
+      (replay.cursorTime ?? '15:00') < '15:00') ||
+      (blind && blind.mode === 'minute' && (blind.cursorTime ?? '15:00') < '15:00')
+  );
+
   const isBlindHidden = Boolean(blind && !blind.revealed);
+  const coachReady = Boolean(settings.coach?.enabled && coachHasKey);
+
+  // Resolve blind-tested stock's themes (plates.name only before reveal; hidden if hideThemes=true; full reasons on reveal)
+  useEffect(() => {
+    if (!blind) {
+      setBlindStockPlates([]);
+      setBlindStockReason(null);
+      return;
+    }
+    if (!blind.revealed && blind.hideThemes) {
+      setBlindStockPlates([]);
+      setBlindStockReason(null);
+      return;
+    }
+    const targetDate = isCursorUnclosed ? sentimentDate : blind.cursorDate;
+    if (!targetDate) return;
+    let alive = true;
+    setBlindStockPlates([]);
+    setBlindStockReason(null);
+    backend
+      .getLadder(targetDate, blind.revealed, asOf)
+      .then((list) => {
+        if (!alive) return;
+        const match = list.find((s) => s.code === blind.code);
+        if (!match) {
+          setBlindStockPlates([]);
+          setBlindStockReason(null);
+          return;
+        }
+        setBlindStockPlates(
+          blind.revealed
+            ? match.plates ?? []
+            : (match.plates ?? []).map((p) => ({ name: p.name }))
+        );
+        setBlindStockReason(blind.revealed ? match.reason ?? null : null);
+      })
+      .catch(() => {
+        if (alive) {
+          setBlindStockPlates([]);
+          setBlindStockReason(null);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [blind?.code, blind?.cursorDate, blind?.mode, blind?.revealed, blind?.hideThemes, sentimentDate, isCursorUnclosed, asOf]);
 
   // ========== Watchlist actions ==========
   const watchlistCodes = useMemo(() => new Set(watchlist.map((w) => w.code)), [watchlist]);
@@ -852,6 +938,7 @@ export default function App() {
       end?: string;
       maxSteps: number;
       tags?: string[];
+      hideThemes?: boolean;
     }) => {
       setBlindLaunchLoading(true);
       setLastBlindOpts(opts);
@@ -945,6 +1032,7 @@ export default function App() {
           records: [],
           account: createInitialAccount(),
           showDailyContext: opts.mode === 'minute',
+          hideThemes: Boolean(opts.hideThemes),
         });
 
         setRightTab('sentiment');
@@ -957,6 +1045,121 @@ export default function App() {
         );
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '盲测出题失败', 'error');
+      } finally {
+        setBlindLaunchLoading(false);
+      }
+    },
+    [meta, updateActivePane, bumpPaneReload, activePane.id, pushToast]
+  );
+
+  // ========== MISTAKE BOOK BLIND REVIEW ENGINE ==========
+  const startMistakeReview = useCallback(
+    async (entry: MistakeEntry) => {
+      setBlindLaunchLoading(true);
+      setBlindPhase(undefined);
+      setBlindRole(undefined);
+      const reviewMode: QuizMode = entry.mode === 'minute' ? 'minute' : 'daily';
+      const stepDate = entry.stepDate || entry.date;
+      try {
+        let timeline: BlindSession['timeline'] = [];
+        let period: ChartPeriod = '1d';
+        let startIdx = 0;
+
+        if (reviewMode === 'daily') {
+          const maxD = meta?.dailyRange[1] ?? shiftCalendarDays(stepDate, 45);
+          const daysAfter = await backend.getTradingDays(stepDate, maxD);
+          const seq = daysAfter.slice(0, 6);
+          if (seq.length < 2) {
+            throw new Error('该错题日期之后交易日不足，无法进入复习盲测');
+          }
+          timeline = seq.map((d) => ({
+            ms: shanghaiToMs(d, '15:00'),
+            end: d,
+            date: d,
+            open: 0,
+            close: 0,
+          }));
+          period = '1d';
+          startIdx = 0;
+        } else {
+          const times = getAShareMinuteTimes();
+          timeline = times.map((t) => ({
+            ms: shanghaiToMs(stepDate, t),
+            end: `${stepDate} ${t}`,
+            date: stepDate,
+            time: t,
+            open: 0,
+            close: 0,
+          }));
+          period = 'time';
+          const targetTime = entry.stepTime?.slice(0, 5) || '09:45';
+          const exactIdx = times.findIndex((t) => t >= targetTime);
+          startIdx = exactIdx >= 0 ? exactIdx : Math.min(15, timeline.length - 1);
+        }
+
+        const first = timeline[startIdx];
+        const resp = await backend.getBars({
+          code: entry.code,
+          period: chartPeriodToBackend(period),
+          end: first.end,
+          limit: 2,
+          adjust: 'qfq',
+        });
+        const curBar = resp.bars[resp.bars.length - 1];
+
+        setReplay(null);
+        setBlindLaunchOpen(false);
+        setBlindRevealOpen(false);
+        setView('chart');
+        setLayoutMode('1');
+        updateActivePane({
+          code: entry.code,
+          name: resp.name || entry.name || entry.code,
+          period,
+          adjust: 'qfq',
+        });
+
+        setBlind({
+          quizId: `mistake-review-${entry.id}-${Date.now()}`,
+          mode: reviewMode,
+          pool: entry.pool ?? 'all',
+          tags: ['mistake_review'],
+          code: entry.code,
+          name: resp.name || entry.name || entry.code,
+          anchorDate: stepDate,
+          period,
+          cursorDate: first.date,
+          cursorTime: first.time,
+          cursorEnd: first.end,
+          cursorMs: curBar?.t ?? first.ms,
+          lastClose: curBar?.close ?? 0,
+          stepIdx: startIdx,
+          maxSteps: timeline.length - 1,
+          playing: false,
+          speed: reviewMode === 'minute' ? 5 : 1,
+          revealed: false,
+          timeline,
+          records: [],
+          account: createInitialAccount(),
+          showDailyContext: reviewMode === 'minute',
+          hideThemes: false,
+          mistakeReview: {
+            entryId: entry.id,
+            stage: entry.review.stage,
+            originalAction: entry.action,
+            originalNote: entry.note,
+            originalStepDate: stepDate,
+          },
+        });
+
+        setRightTab('sentiment');
+        bumpPaneReload(activePane.id);
+        pushToast(
+          `已进入错题复习（Stage ${entry.review.stage}，名称与日期已隐藏），请重新做出判断`,
+          'info'
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '启动错题复习失败', 'error');
       } finally {
         setBlindLaunchLoading(false);
       }
@@ -1121,10 +1324,27 @@ export default function App() {
         // Daily blind: advance 1 trading day & evaluate outcome immediately
         await stepBlindForward();
         const out = journalId ? await backend.journalOutcome(journalId).catch(() => null) : null;
+
+        let mistakeRevRes: { correct: boolean; review: Awaited<ReturnType<typeof backend.mistakeReview>> } | null = null;
+        if (blind.mistakeReview && !blind.mistakeReview.done && out?.available && out.correct !== null) {
+          try {
+            const nextRev = await backend.mistakeReview(blind.mistakeReview.entryId, out.correct);
+            mistakeRevRes = { correct: out.correct, review: nextRev };
+          } catch {
+            // ignore mistake review update error
+          }
+        }
+
         setBlind((prev) => {
           if (!prev) return prev;
           return {
             ...prev,
+            revealed: mistakeRevRes ? true : prev.revealed,
+            playing: mistakeRevRes ? false : prev.playing,
+            mistakeReview:
+              prev.mistakeReview && mistakeRevRes
+                ? { ...prev.mistakeReview, done: true, result: mistakeRevRes }
+                : prev.mistakeReview,
             records: [
               ...prev.records,
               {
@@ -1143,9 +1363,72 @@ export default function App() {
             ],
           };
         });
+        if (mistakeRevRes) {
+          setBlindRevealOpen(true);
+          pushToast(
+            mistakeRevRes.correct
+              ? `错题复习答对！已升级至 Stage ${mistakeRevRes.review.stage}（下次 ${mistakeRevRes.review.dueDate}）`
+              : `错题复习答错，已重置回 Stage 0（下次 ${mistakeRevRes.review.dueDate}）`,
+            mistakeRevRes.correct ? 'success' : 'warn'
+          );
+        }
         void refreshJournal();
       } else {
-        // Minute blind: record intraday decision (outcome evaluated on reveal so next-day isn't leaked intraday!)
+        // Minute blind: if in mistake review mode, evaluate & update mistake_review immediately and reveal!
+        if (blind.mistakeReview && !blind.mistakeReview.done && journalId) {
+          const out = await backend.journalOutcome(journalId).catch(() => null);
+          let mistakeRevRes: { correct: boolean; review: Awaited<ReturnType<typeof backend.mistakeReview>> } | null = null;
+          if (out?.available && out.correct !== null) {
+            try {
+              const nextRev = await backend.mistakeReview(blind.mistakeReview.entryId, out.correct);
+              mistakeRevRes = { correct: out.correct, review: nextRev };
+            } catch {
+              // ignore
+            }
+          }
+          setBlind((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              playing: false,
+              revealed: true,
+              mistakeReview:
+                prev.mistakeReview && mistakeRevRes
+                  ? { ...prev.mistakeReview, done: true, result: mistakeRevRes }
+                  : prev.mistakeReview,
+              records: [
+                ...prev.records,
+                {
+                  step: prev.records.length + 1,
+                  date: prev.cursorDate,
+                  time: prev.cursorTime,
+                  action,
+                  confidence,
+                  note,
+                  sentimentPhase,
+                  role,
+                  nextOpenRet: out?.nextOpenRet ?? null,
+                  nextCloseRet: out?.nextCloseRet ?? null,
+                  correct: out?.correct ?? null,
+                  journalId,
+                },
+              ],
+            };
+          });
+          setBlindRevealOpen(true);
+          if (mistakeRevRes) {
+            pushToast(
+              mistakeRevRes.correct
+                ? `错题复习答对！已升级至 Stage ${mistakeRevRes.review.stage}（下次 ${mistakeRevRes.review.dueDate}）`
+                : `错题复习答错，已重置回 Stage 0（下次 ${mistakeRevRes.review.dueDate}）`,
+              mistakeRevRes.correct ? 'success' : 'warn'
+            );
+          }
+          void refreshJournal();
+          return;
+        }
+
+        // Standard minute blind: record intraday decision (outcome evaluated on reveal so next-day isn't leaked intraday!)
         setBlind((prev) => {
           if (!prev) return prev;
           return {
@@ -1465,6 +1748,15 @@ export default function App() {
         onOpenIndicators={() => setIndicatorModalOpen(true)}
         onToggleReplay={handleToggleReplay}
         onOpenBlindTest={() => setBlindLaunchOpen(true)}
+        onOpenNewsQuiz={() => {
+          setTrainingFocusStage('news');
+          setView('training');
+        }}
+        onOpenMistakeBook={() => {
+          setStatsFocusSubTab('mistakes');
+          setView('stats');
+        }}
+        dueMistakeCount={dueMistakeCount}
         onChangeLayout={(m) => {
           setLayoutMode(m);
           if (m === '1') setActivePaneId(panes[0].id);
@@ -1600,6 +1892,7 @@ export default function App() {
               onReplayChangeLotSize={(lotSize) =>
                 setReplay((r) => (r ? { ...r, account: { ...r.account, lotSize } } : null))
               }
+              blindPlates={blindStockPlates}
               blindConfidence={blindConfidence}
               onChangeBlindConfidence={setBlindConfidence}
               blindPhase={blindPhase}
@@ -1662,7 +1955,7 @@ export default function App() {
             )}
           </div>
 
-          {/* Right 4-Tab Panel */}
+          {/* Right 5-Tab Panel */}
           {rightOpen && (
             <RightPanel
               activeTab={rightTab}
@@ -1670,10 +1963,16 @@ export default function App() {
               activeCode={activePane.code}
               activeName={activePane.name}
               cursorDate={cursorDate}
+              cursorTime={cursorTime}
+              asOf={asOf}
               sentimentDate={sentimentDate}
               isIntradaySentimentPrev={isIntradaySentimentPrev}
+              isCursorUnclosed={isCursorUnclosed}
               isBlindHidden={isBlindHidden}
               isReplayOrBlind={Boolean(replay || blind)}
+              hideThemesInBlind={Boolean(blind?.hideThemes)}
+              activeStockPlates={blind ? blindStockPlates : undefined}
+              activeStockReason={blind ? blindStockReason : undefined}
               watchlist={watchlist}
               onSelectSymbol={handleSwitchSymbol}
               onAddWatchlist={() =>
@@ -1694,6 +1993,8 @@ export default function App() {
         <SentimentPage
           meta={meta}
           theme={settings.theme}
+          asOf={asOf}
+          revealReasons={!isBlindHidden}
           focusDate={sentimentFocusDate}
           onFocusDateHandled={() => setSentimentFocusDate(null)}
           onOpenMinuteReplay={handleOpenMinuteReplay}
@@ -1705,10 +2006,16 @@ export default function App() {
       {view === 'training' && (
         <TrainingPage
           meta={meta}
+          asOf={asOf}
           theme={settings.theme}
+          upColor={settings.upColor}
           cursorDate={cursorDate}
           isReplayActive={replay?.phase === 'active'}
           journalEntries={journalEntries}
+          coachReady={coachReady}
+          dueMistakeCount={dueMistakeCount}
+          focusStage={trainingFocusStage}
+          onFocusStageHandled={() => setTrainingFocusStage(null)}
           onStartTrainingBlind={(opts) => void startBlindTest(opts)}
           onStartLeaderReplay={handleStartLeaderReplay}
           onOpenSentimentDate={(date) => {
@@ -1720,6 +2027,12 @@ export default function App() {
             setManualJournalOpen(true);
           }}
           onSelectJournalEntry={setSelectedJournalEntry}
+          onOpenSettings={() => setSettingsModalOpen(true)}
+          onOpenMistakeBook={() => {
+            setStatsFocusSubTab('mistakes');
+            setView('stats');
+          }}
+          onJournalUpdated={() => void refreshJournal()}
           onToast={pushToast}
         />
       )}
@@ -1730,6 +2043,13 @@ export default function App() {
           entries={journalEntries}
           stats={journalStats}
           loading={journalLoading}
+          theme={settings.theme}
+          coachReady={coachReady}
+          dueMistakeCount={dueMistakeCount}
+          focusSubTab={statsFocusSubTab}
+          onFocusSubTabHandled={() => setStatsFocusSubTab(null)}
+          mistakeRefreshNonce={mistakeRefreshNonce}
+          coachHistoryRefreshNonce={coachHistoryRefreshNonce}
           onRefresh={() => void refreshJournal()}
           onSelectEntry={setSelectedJournalEntry}
           onDeleteEntry={async (id) => {
@@ -1743,6 +2063,9 @@ export default function App() {
           }}
           onOpenStockChart={(code, name) => handleSwitchSymbol(code, name)}
           onStartBlindTest={() => setBlindLaunchOpen(true)}
+          onStartMistakeReview={(entry) => void startMistakeReview(entry)}
+          onOpenSettings={() => setSettingsModalOpen(true)}
+          onToast={pushToast}
         />
       )}
 
@@ -1792,6 +2115,9 @@ export default function App() {
       <BlindRevealModal
         open={blindRevealOpen}
         blind={blind}
+        asOf={asOf}
+        coachReady={coachReady}
+        onOpenSettings={() => setSettingsModalOpen(true)}
         onRestart={() => void startBlindTest(lastBlindOpts)}
         onExit={() => {
           setBlind(null);
@@ -1805,6 +2131,8 @@ export default function App() {
         open={settingsModalOpen}
         settings={settings}
         meta={meta}
+        coachHasKey={coachHasKey}
+        onCoachHasKeyChange={setCoachHasKey}
         onUpdateSettings={(next) => {
           const dirChanged = next.dataDir !== settings.dataDir;
           setSettings(next);
@@ -1841,6 +2169,9 @@ export default function App() {
 
       <JournalDetailModal
         entry={selectedJournalEntry}
+        coachReady={coachReady}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+        onCoachReviewed={() => setCoachHistoryRefreshNonce((n) => n + 1)}
         onClose={() => setSelectedJournalEntry(null)}
         onDelete={async (id) => {
           try {

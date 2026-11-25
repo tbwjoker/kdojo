@@ -3,6 +3,7 @@ import type {
   AdjustMode,
   ChartPeriod,
   JournalAction,
+  MistakeReview,
   QuizMode,
   QuizPool,
   SentimentPhase,
@@ -11,7 +12,7 @@ import type {
 
 export type AppView = 'chart' | 'sentiment' | 'training' | 'stats' | 'guide';
 export type LayoutMode = '1' | '2' | '4';
-export type RightTab = 'watchlist' | 'info' | 'sentiment' | 'ladder';
+export type RightTab = 'watchlist' | 'info' | 'sentiment' | 'ladder' | 'news';
 export type BottomTab = 'journal' | 'stats';
 
 export type DrawingToolId =
@@ -139,6 +140,19 @@ export interface BlindSession {
   records: BlindStepRecord[];
   account: SimAccountState;
   showDailyContext?: boolean; // For minute blind test: optional prev-60d daily split
+  hideThemes?: boolean; // Advanced mode: hide plates.name during blind test
+  mistakeReview?: {
+    entryId: number;
+    stage: number;
+    originalAction: JournalAction;
+    originalNote: string;
+    originalStepDate: string;
+    done?: boolean;
+    result?: {
+      correct: boolean;
+      review: MistakeReview;
+    };
+  };
 }
 
 export interface ToastMessage {

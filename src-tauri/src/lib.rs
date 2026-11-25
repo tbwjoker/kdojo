@@ -1,9 +1,13 @@
 pub mod backend;
+pub mod coach;
 #[cfg(feature = "desktop")]
 mod commands;
 pub mod engine;
+mod extras;
 mod local;
 pub mod model;
+mod news;
+pub mod review;
 pub mod time;
 
 #[cfg(feature = "desktop")]
@@ -31,6 +35,17 @@ pub fn run() {
             get_sentiment,
             get_sentiment_overview,
             get_ladder,
+            get_themes,
+            get_news,
+            news_quiz_random,
+            news_quiz_answer,
+            news_stats,
+            mistakes_list,
+            mistake_review,
+            coach_set_key,
+            coach_has_key,
+            coach_review,
+            coach_history,
             get_trading_days,
             random_quiz,
             journal_add,

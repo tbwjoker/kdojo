@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Activity, AlertCircle, Calendar, Flame, History, Play, Search } from 'lucide-preact';
+import {
+  Activity,
+  AlertCircle,
+  Calendar,
+  ChevronDown,
+  ChevronRight,
+  Flame,
+  History,
+  Play,
+  Search,
+  Tag,
+} from 'lucide-preact';
 import { backend } from '../api/backend';
 import type {
   LadderStock,
@@ -8,6 +19,7 @@ import type {
   OverviewBucket,
   SentimentDay,
   SentimentOverviewBucket,
+  ThemeItem,
   ThemeMode,
 } from '../api/types';
 import { SentimentCurveChart } from '../components/SentimentCurveChart';
@@ -38,6 +50,8 @@ const MARKET_EVENTS = marketEventsRaw as MarketEvent[];
 interface SentimentPageProps {
   meta: MetaInfo | null;
   theme: ThemeMode;
+  asOf?: string;
+  revealReasons?: boolean;
   focusDate?: string | null;
   onFocusDateHandled?: () => void;
   onOpenMinuteReplay: (code: string, name: string, date: string) => void;
@@ -65,6 +79,8 @@ function detectPreset(
 export function SentimentPage({
   meta,
   theme,
+  asOf,
+  revealReasons = true,
   focusDate,
   onFocusDateHandled,
   onOpenMinuteReplay,
@@ -87,10 +103,14 @@ export function SentimentPage({
 
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState('');
+  const [rightSubTab, setRightSubTab] = useState<'ladder' | 'themes'>('ladder');
   const [ladder, setLadder] = useState<LadderStock[]>([]);
+  const [themes, setThemes] = useState<ThemeItem[]>([]);
+  const [expandedTheme, setExpandedTheme] = useState<string | null>(null);
   const [ladderFilter, setLadderFilter] = useState<'all' | 'limitup' | 'broken'>('all');
   const [loading, setLoading] = useState(false);
   const [ladderLoading, setLadderLoading] = useState(false);
+  const [themesLoading, setThemesLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const allDates = useMemo(() => series.map((d) => d.date), [series]);
@@ -107,19 +127,38 @@ export function SentimentPage({
     return () => window.clearTimeout(t);
   }, [dateHint]);
 
-  const loadLadder = useCallback(async (date: string) => {
-    if (!date) return;
-    setSelectedDate(date);
-    setLadderLoading(true);
-    try {
-      const list = await backend.getLadder(date);
-      setLadder(list);
-    } catch {
-      setLadder([]);
-    } finally {
-      setLadderLoading(false);
-    }
+  const loadLadder = useCallback((date: string) => {
+    if (date) setSelectedDate(date);
   }, []);
+
+  useEffect(() => {
+    if (!selectedDate) return;
+    let alive = true;
+    setLadderLoading(true);
+    setThemesLoading(true);
+    setLadder([]);
+    setThemes([]);
+    Promise.all([
+      backend.getLadder(selectedDate, revealReasons, asOf).catch(() => [] as LadderStock[]),
+      backend.getThemes(selectedDate, asOf).catch(() => [] as ThemeItem[]),
+    ])
+      .then(([list, themeList]) => {
+        if (!alive) return;
+        setLadder(list);
+        setThemes(revealReasons ? themeList : themeList.map((item) => ({ ...item, reason: undefined })));
+        setExpandedTheme((prev) =>
+          prev && themeList.some((item) => item.plate === prev) ? prev : themeList[0]?.plate ?? null
+        );
+      })
+      .finally(() => {
+        if (!alive) return;
+        setLadderLoading(false);
+        setThemesLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedDate, asOf, revealReasons]);
 
   // Sync start/end text inputs whenever viewRange updates
   const syncInputsFromRange = useCallback(
@@ -460,7 +499,7 @@ export function SentimentPage({
 
   return (
     <div class="full-page">
-      <TopProgressBar active={loading || ladderLoading} />
+      <TopProgressBar active={loading || ladderLoading || themesLoading} />
 
       <div class="page-toolbar">
         <span class="page-title">
@@ -721,12 +760,18 @@ export function SentimentPage({
           )}
         </div>
 
-        {/* Right: Selected Day Summary + Ladder + 1-click Minute Replay */}
+        {/* Right: Selected Day Summary + Ladder / Themes Sub-tabs + 1-click Minute Replay */}
         <aside class="sentiment-right">
           <div class="panel-section-head">
             <div>
-              <div class="panel-section-title">当日连板梯队</div>
-              <div class="panel-section-sub">点击个股看日 K，点击右侧按钮开当日分时回放</div>
+              <div class="panel-section-title">
+                {rightSubTab === 'ladder' ? '当日连板梯队' : '当日题材排行'}
+              </div>
+              <div class="panel-section-sub">
+                {rightSubTab === 'ladder'
+                  ? '悬停题材看原因 · 点股看日K · 点分时回放'
+                  : '按涨停数降序 · 点击题材展开涨停股与龙头'}
+              </div>
             </div>
             <select
               class="tb-select tb-select-sm mono"
@@ -739,6 +784,33 @@ export function SentimentPage({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div class="seg-group" style={{ width: '100%' }} role="tablist" aria-label="右侧子标签">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightSubTab === 'ladder'}
+              data-testid="sentiment-subtab-ladder"
+              class={`seg-btn ${rightSubTab === 'ladder' ? 'active' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => setRightSubTab('ladder')}
+            >
+              <Flame size={12} strokeWidth={1.8} />
+              <span>梯队 ({ladder.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightSubTab === 'themes'}
+              data-testid="sentiment-subtab-themes"
+              class={`seg-btn ${rightSubTab === 'themes' ? 'active' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => setRightSubTab('themes')}
+            >
+              <Tag size={12} strokeWidth={1.8} />
+              <span>题材 ({themes.length})</span>
+            </button>
           </div>
 
           {selectedDay && (
@@ -768,7 +840,7 @@ export function SentimentPage({
                 </div>
               </div>
 
-              {boardChips.length > 0 && (
+              {boardChips.length > 0 && rightSubTab === 'ladder' && (
                 <div class="chips-wrap num">
                   {boardChips.map(([b, cnt]) => (
                     <span key={b} class={`ladder-chip ${b >= 3 ? 'hot' : ''}`}>
@@ -780,95 +852,241 @@ export function SentimentPage({
             </>
           )}
 
-          <div class="seg-group" style={{ width: '100%' }}>
-            {(
-              [
-                ['all', `全部 ${ladder.length}`],
-                ['limitup', `涨停 ${ladder.filter((x) => x.isLimitUp).length}`],
-                ['broken', `炸板 ${ladder.filter((x) => x.broken).length}`],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                type="button"
-                class={`seg-btn num ${ladderFilter === k ? 'active' : ''}`}
-                style={{ flex: 1 }}
-                onClick={() => setLadderFilter(k)}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
+          {rightSubTab === 'ladder' ? (
+            <>
+              <div class="seg-group" style={{ width: '100%' }}>
+                {(
+                  [
+                    ['all', `全部 ${ladder.length}`],
+                    ['limitup', `涨停 ${ladder.filter((x) => x.isLimitUp).length}`],
+                    ['broken', `炸板 ${ladder.filter((x) => x.broken).length}`],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    class={`seg-btn num ${ladderFilter === k ? 'active' : ''}`}
+                    style={{ flex: 1 }}
+                    onClick={() => setLadderFilter(k)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
 
-          <div style={{ flex: 1, overflowY: 'auto' }}>
-            {ladderLoading && ladder.length === 0 ? (
-              <SkeletonRows rows={9} />
-            ) : filteredLadder.length === 0 ? (
-              <EmptyState
-                compact
-                icon={<Flame size={18} strokeWidth={1.6} />}
-                title="当日无符合条件的个股"
-                description="可切换上方筛选维度查看当日完整梯队"
-                actionLabel={ladderFilter !== 'all' ? '显示全部' : undefined}
-                onAction={ladderFilter !== 'all' ? () => setLadderFilter('all') : undefined}
-              />
-            ) : (
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>股票</th>
-                    <th>梯队</th>
-                    <th class="td-right">涨幅</th>
-                    <th class="td-right">成交/换手</th>
-                    <th class="td-right">回放</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredLadder.map((s) => (
-                    <tr key={s.code} class="clickable" onClick={() => onOpenStockChart(s.code, s.name)}>
-                      <td>
-                        <div style={{ fontWeight: 600, color: 'var(--text-bright)' }}>{s.name}</div>
-                        <div class="text-muted mono" style={{ fontSize: '10px' }}>
-                          {s.code} · {formatMv(s.circMv)}
-                        </div>
-                      </td>
-                      <td>
-                        {s.broken ? (
-                          <span class="badge badge-warn">炸板</span>
-                        ) : s.board >= 2 ? (
-                          <span class="badge badge-up">{s.board}连板</span>
-                        ) : (
-                          <span class="badge badge-up">首板</span>
-                        )}
-                      </td>
-                      <td class={`td-right ${pctColorClass(s.pctChg)}`} style={{ fontWeight: 600 }}>
-                        {formatPct(s.pctChg)}
-                      </td>
-                      <td class="td-right">
-                        <div>{formatAmount(s.amount)}</div>
-                        <div class="text-muted" style={{ fontSize: '10px' }}>
-                          换 {s.turnover.toFixed(1)}%
-                        </div>
-                      </td>
-                      <td class="td-right">
+              <div style={{ flex: 1, overflowY: 'auto' }}>
+                {ladderLoading && ladder.length === 0 ? (
+                  <SkeletonRows rows={9} />
+                ) : filteredLadder.length === 0 ? (
+                  <EmptyState
+                    compact
+                    icon={<Flame size={18} strokeWidth={1.6} />}
+                    title="当日无符合条件的个股"
+                    description="可切换上方筛选维度查看当日完整梯队"
+                    actionLabel={ladderFilter !== 'all' ? '显示全部' : undefined}
+                    onAction={ladderFilter !== 'all' ? () => setLadderFilter('all') : undefined}
+                  />
+                ) : (
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>股票 / 题材</th>
+                        <th>梯队</th>
+                        <th class="td-right">涨幅</th>
+                        <th class="td-right">成交/换手</th>
+                        <th class="td-right">回放</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredLadder.map((s) => (
+                        <tr key={s.code} class="clickable" onClick={() => onOpenStockChart(s.code, s.name)}>
+                          <td style={{ whiteSpace: 'normal' }}>
+                            <div
+                              style={{ fontWeight: 600, color: 'var(--text-bright)' }}
+                              {...(s.reason ? tip(`涨停归因：${s.reason}`, undefined, 'top') : {})}
+                            >
+                              {s.name}
+                            </div>
+                            <div class="text-muted mono" style={{ fontSize: '10px' }}>
+                              {s.code} · {formatMv(s.circMv)}
+                            </div>
+                            {s.plates && s.plates.length > 0 && (
+                              <div class="theme-pills-wrap" style={{ marginTop: '3px' }}>
+                                {s.plates.map((pl) => (
+                                  <span
+                                    key={pl.name}
+                                    class="theme-pill theme-pill-xs"
+                                    onClick={(e) => e.stopPropagation()}
+                                    {...(pl.reason || s.reason
+                                      ? tip(`${pl.name}：${pl.reason || s.reason}`, undefined, 'top')
+                                      : {})}
+                                  >
+                                    {pl.name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            {s.broken ? (
+                              <span class="badge badge-warn">炸板</span>
+                            ) : s.board >= 2 ? (
+                              <span class="badge badge-up">{s.board}连板</span>
+                            ) : (
+                              <span class="badge badge-up">首板</span>
+                            )}
+                          </td>
+                          <td class={`td-right ${pctColorClass(s.pctChg)}`} style={{ fontWeight: 600 }}>
+                            {formatPct(s.pctChg)}
+                          </td>
+                          <td class="td-right">
+                            <div>{formatAmount(s.amount)}</div>
+                            <div class="text-muted" style={{ fontSize: '10px' }}>
+                              换 {s.turnover === null ? '—' : `${s.turnover.toFixed(1)}%`}
+                            </div>
+                          </td>
+                          <td class="td-right">
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-primary"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenMinuteReplay(s.code, s.name, selectedDate);
+                              }}
+                            >
+                              <Play size={10} strokeWidth={2.2} fill="currentColor" />
+                              分时
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </>
+          ) : (
+            <div style={{ flex: 1, overflowY: 'auto' }} data-testid="sentiment-themes-list">
+              {themesLoading && themes.length === 0 ? (
+                <SkeletonRows rows={6} />
+              ) : themes.length === 0 ? (
+                <EmptyState
+                  compact
+                  icon={<Tag size={18} strokeWidth={1.6} />}
+                  title={meta?.extras?.themes ? '当日无题材归因记录' : '未导入题材数据'}
+                  description={
+                    meta?.extras?.themes
+                      ? `${selectedDate} 未匹配到涨停题材聚合，可切换 2019 年后的交易日`
+                      : '本地数据目录未检测到 extras/xgb_limitup.parquet，导入后自动展示每日题材排行'
+                  }
+                />
+              ) : (
+                <div class="theme-rank-list">
+                  {themes.map((th, idx) => {
+                    const isOpen = expandedTheme === th.plate;
+                    const leaderCodes = new Set(th.leaders.map((l) => l.code));
+                    const extraStocks = ladder.filter(
+                      (s) =>
+                        s.isLimitUp &&
+                        !leaderCodes.has(s.code) &&
+                        s.plates?.some((p) => p.name === th.plate)
+                    );
+                    return (
+                      <div key={th.plate} class={`theme-rank-card ${isOpen ? 'open' : ''}`}>
                         <button
                           type="button"
-                          class="btn btn-sm btn-primary"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenMinuteReplay(s.code, s.name, selectedDate);
-                          }}
+                          class="theme-rank-head"
+                          data-testid={`theme-card-${idx}`}
+                          onClick={() => setExpandedTheme(isOpen ? null : th.plate)}
                         >
-                          <Play size={10} strokeWidth={2.2} fill="currentColor" />
-                          分时
+                          <span class="theme-rank-idx num">{idx + 1}</span>
+                          <span class="theme-rank-name">{th.plate}</span>
+                          <span class="badge badge-up num">{th.count}家涨停</span>
+                          <span class="badge badge-board num">最高{th.maxBoard}板</span>
+                          <span class="text-muted" style={{ marginLeft: 'auto', display: 'inline-flex' }}>
+                            {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          </span>
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+
+                        {th.reason && (
+                          <div class="theme-rank-reason">{th.reason}</div>
+                        )}
+
+                        {isOpen && (
+                          <div class="theme-rank-body">
+                            <div class="kv-label" style={{ marginBottom: '4px' }}>
+                              前排龙头（按连板高度与首封时间排序）
+                            </div>
+                            <div class="theme-leaders-list">
+                              {th.leaders.map((ld) => (
+                                <div
+                                  key={ld.code}
+                                  class="theme-leader-row"
+                                  onClick={() => onOpenStockChart(ld.code, ld.name)}
+                                >
+                                  <div style={{ minWidth: 0 }}>
+                                    <span style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
+                                      {ld.name}
+                                    </span>{' '}
+                                    <span class="mono text-muted" style={{ fontSize: '10.5px' }}>
+                                      {ld.code.slice(0, 6)}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                    <span class="badge badge-up num">
+                                      {ld.board >= 2 ? `${ld.board}板` : '首板'}
+                                    </span>
+                                    {ld.firstLimitTime && (
+                                      <span class="mono text-muted" style={{ fontSize: '10.5px' }}>
+                                        首封 {ld.firstLimitTime.slice(0, 5)}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm btn-ghost"
+                                      style={{ height: '20px', padding: '0 6px', fontSize: '10.5px' }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenMinuteReplay(ld.code, ld.name, selectedDate);
+                                      }}
+                                    >
+                                      <Play size={9} strokeWidth={2.2} fill="currentColor" />
+                                      分时
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+
+                            {extraStocks.length > 0 && (
+                              <div style={{ marginTop: '8px' }}>
+                                <div class="kv-label" style={{ marginBottom: '4px' }}>
+                                  同题材其他涨停 ({extraStocks.length})
+                                </div>
+                                <div class="chips-wrap">
+                                  {extraStocks.map((ex) => (
+                                    <button
+                                      key={ex.code}
+                                      type="button"
+                                      class="ladder-chip"
+                                      onClick={() => onOpenStockChart(ex.code, ex.name)}
+                                      {...(ex.reason ? tip(ex.reason, undefined, 'top') : {})}
+                                    >
+                                      {ex.name} <b>{ex.board}板</b>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </aside>
       </div>
     </div>

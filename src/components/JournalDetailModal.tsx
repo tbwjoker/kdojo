@@ -16,16 +16,23 @@ import {
   phaseBadgeClass,
   roleBadgeClass,
 } from '../utils/format';
+import { CoachReviewSection } from './CoachReviewBox';
 import { TopProgressBar } from './UiPrimitives';
 
 interface JournalDetailModalProps {
   entry: JournalEntry | null;
+  coachReady: boolean;
+  onOpenSettings: () => void;
+  onCoachReviewed?: () => void;
   onClose: () => void;
   onDelete: (id: number) => void;
 }
 
 export function JournalDetailModal({
   entry,
+  coachReady,
+  onOpenSettings,
+  onCoachReviewed,
   onClose,
   onDelete,
 }: JournalDetailModalProps) {
@@ -201,6 +208,19 @@ export function JournalDetailModal({
               </div>
             </div>
           )}
+
+          {/* AI Coach Review Section */}
+          <CoachReviewSection
+            key={entry.id}
+            entryIds={[entry.id]}
+            coachReady={coachReady}
+            onOpenSettings={() => {
+              onClose();
+              onOpenSettings();
+            }}
+            onReviewGenerated={onCoachReviewed}
+            compact
+          />
         </div>
 
         <div class="modal-footer">

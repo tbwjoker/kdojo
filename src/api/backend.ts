@@ -5,6 +5,8 @@ import type {
   AdjustMode,
   BarPeriod,
   BarsResponse,
+  CoachHistoryItem,
+  CoachReviewResult,
   DayInfo,
   JournalEntry,
   JournalEntryInput,
@@ -13,6 +15,14 @@ import type {
   JournalStatsParams,
   LadderStock,
   MetaInfo,
+  MistakeEntry,
+  MistakeReview,
+  NewsItem,
+  NewsQuiz,
+  NewsQuizAnswerInput,
+  NewsQuizAnswerResult,
+  NewsQuizKind,
+  NewsStats,
   OverviewBucket,
   PhaseCheckin,
   QuizInfo,
@@ -25,6 +35,7 @@ import type {
   Settings,
   SettingsPatch,
   SymbolItem,
+  ThemeItem,
   TrainingData,
   WatchlistItem,
 } from './types';
@@ -80,8 +91,18 @@ export const backend = {
   },
 
   setSettings(patch: SettingsPatch): Promise<Settings> {
-    if (!isTauriEnv()) return mockApi.setSettings(patch);
-    return tauriInvoke<Settings>('set_settings', { patch });
+    const safePatch: SettingsPatch = {};
+    if (patch.dataDir !== undefined) safePatch.dataDir = patch.dataDir;
+    if (patch.theme !== undefined) safePatch.theme = patch.theme;
+    if (patch.upColor !== undefined) safePatch.upColor = patch.upColor;
+    if (patch.coach !== undefined) {
+      safePatch.coach = {};
+      if (patch.coach.enabled !== undefined) safePatch.coach.enabled = patch.coach.enabled;
+      if (patch.coach.baseUrl !== undefined) safePatch.coach.baseUrl = patch.coach.baseUrl;
+      if (patch.coach.model !== undefined) safePatch.coach.model = patch.coach.model;
+    }
+    if (!isTauriEnv()) return mockApi.setSettings(safePatch);
+    return tauriInvoke<Settings>('set_settings', { patch: safePatch });
   },
 
   getMeta(): Promise<MetaInfo> {
@@ -120,9 +141,84 @@ export const backend = {
     return tauriInvoke<SentimentOverviewBucket[]>('get_sentiment_overview', { bucket });
   },
 
-  getLadder(date: string): Promise<LadderStock[]> {
-    if (!isTauriEnv()) return mockApi.getLadder(date);
-    return tauriInvoke<LadderStock[]>('get_ladder', { date });
+  getLadder(date: string, revealReasons?: boolean, asOf?: string): Promise<LadderStock[]> {
+    if (!isTauriEnv()) return mockApi.getLadder(date, revealReasons, asOf);
+    return tauriInvoke<LadderStock[]>('get_ladder', compactArgs({ date, revealReasons, asOf }));
+  },
+
+  getThemes(date: string, asOf?: string): Promise<ThemeItem[]> {
+    if (!isTauriEnv()) return mockApi.getThemes(date, asOf);
+    return tauriInvoke<ThemeItem[]>('get_themes', compactArgs({ date, asOf }));
+  },
+
+  getNews(params: {
+    start: string;
+    end: string;
+    limit?: number;
+    query?: string;
+  }): Promise<NewsItem[]> {
+    if (!isTauriEnv()) return mockApi.getNews(params);
+    return tauriInvoke<NewsItem[]>(
+      'get_news',
+      compactArgs(params as Record<string, unknown>)
+    );
+  },
+
+  newsQuizRandom(kind?: NewsQuizKind): Promise<NewsQuiz> {
+    if (!isTauriEnv()) return mockApi.newsQuizRandom(kind);
+    return tauriInvoke<NewsQuiz>(
+      'news_quiz_random',
+      compactArgs(kind ? { kind } : undefined)
+    );
+  },
+
+  newsQuizAnswer(params: NewsQuizAnswerInput): Promise<NewsQuizAnswerResult> {
+    if (!isTauriEnv()) return mockApi.newsQuizAnswer(params);
+    return tauriInvoke<NewsQuizAnswerResult>('news_quiz_answer', {
+      quizId: params.quizId,
+      picks: params.picks,
+      direction: params.direction,
+      strength: params.strength,
+      note: params.note,
+    });
+  },
+
+  newsStats(): Promise<NewsStats> {
+    if (!isTauriEnv()) return mockApi.newsStats();
+    return tauriInvoke<NewsStats>('news_stats');
+  },
+
+  mistakesList(due?: boolean): Promise<MistakeEntry[]> {
+    if (!isTauriEnv()) return mockApi.mistakesList(due);
+    return tauriInvoke<MistakeEntry[]>(
+      'mistakes_list',
+      due === undefined ? undefined : { due }
+    );
+  },
+
+  mistakeReview(id: number, correct: boolean): Promise<MistakeReview> {
+    if (!isTauriEnv()) return mockApi.mistakeReview(id, correct);
+    return tauriInvoke<MistakeReview>('mistake_review', { id, correct });
+  },
+
+  coachSetKey(key: string): Promise<{ ok: boolean; saved: boolean }> {
+    if (!isTauriEnv()) return mockApi.coachSetKey(key);
+    return tauriInvoke<{ ok: boolean; saved: boolean }>('coach_set_key', { key });
+  },
+
+  coachHasKey(): Promise<boolean> {
+    if (!isTauriEnv()) return mockApi.coachHasKey();
+    return tauriInvoke<boolean>('coach_has_key');
+  },
+
+  coachReview(entryIds: number[], refresh?: boolean): Promise<CoachReviewResult> {
+    if (!isTauriEnv()) return mockApi.coachReview(entryIds, refresh);
+    return tauriInvoke<CoachReviewResult>('coach_review', compactArgs({ entryIds, refresh }));
+  },
+
+  coachHistory(limit?: number): Promise<CoachHistoryItem[]> {
+    if (!isTauriEnv()) return mockApi.coachHistory(limit);
+    return tauriInvoke<CoachHistoryItem[]>('coach_history', compactArgs({ limit }));
   },
 
   getTradingDays(start: string, end: string): Promise<string[]> {

@@ -176,6 +176,7 @@ export function BottomPanel({
                 <option value="all">全部模式</option>
                 <option value="daily">日线盲测</option>
                 <option value="minute">分时盲测</option>
+                <option value="news">新闻辨析</option>
                 <option value="free">自由回放</option>
               </select>
               <select
@@ -303,6 +304,8 @@ export function BottomPanel({
                                 ? 'badge-board'
                                 : e.mode === 'minute'
                                 ? 'badge-warn'
+                                : e.mode === 'news'
+                                ? 'badge-up'
                                 : 'badge-accent'
                             }`}
                           >

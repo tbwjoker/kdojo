@@ -4,6 +4,9 @@ import type {
   BarPeriod,
   BarsResponse,
   BoardType,
+  CalibrationBucket,
+  CoachHistoryItem,
+  CoachReviewResult,
   DayInfo,
   JournalAction,
   JournalEntry,
@@ -14,6 +17,16 @@ import type {
   JournalStatsParams,
   LadderStock,
   MetaInfo,
+  MistakeEntry,
+  MistakeReview,
+  NewsItem,
+  NewsMinuteMarker,
+  NewsQuiz,
+  NewsQuizItem,
+  NewsQuizAnswerInput,
+  NewsQuizAnswerResult,
+  NewsQuizKind,
+  NewsStats,
   OverviewBucket,
   PhaseCheckin,
   QuizInfo,
@@ -28,6 +41,7 @@ import type {
   StatBucket,
   StockRole,
   SymbolItem,
+  ThemeItem,
   TrainingData,
   WatchlistItem,
 } from './types';
@@ -36,7 +50,18 @@ import {
   msToShanghaiDate,
   parseEndParamToMs,
   shanghaiToMs,
+  shiftCalendarDays,
 } from '../utils/format';
+import {
+  buildMockCoachReview,
+  generateTelegraphsForDay,
+  getStockPlates,
+  getStockReason,
+  NEWS_QUIZ_SCENARIOS,
+  seedDefaultCoachHistory,
+  seedDefaultNewsRecent,
+  type NewsQuizScenario,
+} from './mockV04Data';
 
 interface MockStockDef extends SymbolItem {
   pinyin: string;
@@ -538,12 +563,43 @@ function getStore(): MockMarketStore {
 }
 
 // LocalStorage persistence for mock user data
-const LS_SETTINGS = 'kdojo_mock_settings_v1';
+const LS_SETTINGS = 'kdojo_mock_settings_v2';
 const LS_WATCHLIST = 'kdojo_mock_watchlist_v1';
 const LS_DRAWINGS = 'kdojo_mock_drawings_v1';
-const LS_JOURNAL = 'kdojo_mock_journal_v2';
+const LS_JOURNAL = 'kdojo_mock_journal_v3';
 const LS_TRAINING = 'kdojo_mock_training_v1';
 const LS_CHECKINS = 'kdojo_mock_checkins_v1';
+const LS_MISTAKES = 'kdojo_mock_mistakes_v1';
+const LS_COACH_HAS_KEY = 'kdojo_mock_coach_has_key_v1';
+const LS_COACH_HISTORY = 'kdojo_mock_coach_history_v1';
+
+const DEFAULT_COACH_SETTINGS = {
+  enabled: false,
+  baseUrl: 'https://api.openai.com/v1',
+  model: 'gpt-4o-mini',
+};
+
+const MISTAKE_INTERVAL_DAYS = [1, 3, 7, 14, 30] as const;
+
+interface ActiveMockNewsQuiz {
+  quizId: string;
+  date: string;
+  prevDate: string;
+  scenario: NewsQuizScenario;
+  items: NewsQuizItem[];
+  correctIds: string[];
+}
+
+const activeNewsQuizzes = new Map<string, ActiveMockNewsQuiz>();
+let newsQuizRoundRobin = 0;
+
+function todayIsoLocal(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 const DEFAULT_WATCHLIST_CODES = [
   '601127.SH',
@@ -578,18 +634,25 @@ function getInitialSettings(): Settings {
   const urlWizard =
     typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('wizard') === '1';
   const saved = readLS<Settings | null>(LS_SETTINGS, null);
+  const coach = {
+    enabled: saved?.coach?.enabled ?? DEFAULT_COACH_SETTINGS.enabled,
+    baseUrl: saved?.coach?.baseUrl ?? DEFAULT_COACH_SETTINGS.baseUrl,
+    model: saved?.coach?.model ?? DEFAULT_COACH_SETTINGS.model,
+  };
   if (urlWizard) {
     return {
       dataDir: null,
       theme: saved?.theme ?? 'dark',
       upColor: saved?.upColor ?? 'red',
+      coach,
     };
   }
-  if (saved) return saved;
+  if (saved) return { ...saved, coach };
   return {
     dataDir: '/mock/kdojo-store',
     theme: 'dark',
     upColor: 'red',
+    coach,
   };
 }
 
@@ -814,7 +877,146 @@ function seedDefaultJournal(): JournalEntry[] {
     });
   }
 
+  // 4) News discrimination training seeded entries (matches initial newsStats)
+  const newsSeeds = seedDefaultNewsRecent(days, nextId);
+  for (const [nIdx, ns] of newsSeeds.entries()) {
+    const snap = store.sentimentByDate.get(ns.date) ?? null;
+    const isPlunge = ns.code === '300418.SZ' || ns.code === '002475.SZ' || ns.code === '300750.SZ';
+    const actualPct = isPlunge ? -8.4 : 10.0;
+    const pickedDirUp = isPlunge ? !ns.directionCorrect : ns.directionCorrect;
+    entries.push({
+      id: nextId++,
+      createdAt: ns.createdAt ?? `${ns.date}T16:10:00Z`,
+      quizId: ns.quizId,
+      mode: 'news',
+      code: ns.code ?? '601127.SH',
+      name: ns.name ?? '赛力斯',
+      date: ns.date,
+      stepDate: ns.date,
+      action: pickedDirUp ? 'buy' : 'sell',
+      confidence: ns.hit ? (nIdx % 2 === 0 ? 5 : 3) : 2,
+      note: ns.hit
+        ? '盘中/盘前主线催化直接提及公司订单或核心题材，属于强催化'
+        : '误把宏观行业资讯当成个股直接催化，忽略了公告与订单直接性',
+      tags: ['news'],
+      picks: !ns.hit ? ['3'] : ns.precision === 1 ? ['1'] : ns.precision > 0.5 ? ['1', '2', '3'] : ['1', '3'],
+      correctIds: ['1', '2'],
+      actualPct,
+      directionCorrect: ns.directionCorrect,
+      sentimentSnapshot: snap,
+      outcome: {
+        available: true,
+        nextDate: ns.date,
+        entryPrice: null,
+        executionTime: '当日收盘',
+        nextOpen: null,
+        nextClose: null,
+        nextOpenRet: actualPct,
+        nextCloseRet: actualPct,
+        correct: ns.directionCorrect,
+      },
+    });
+  }
+
   return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id);
+}
+
+function getMistakesReviewMap(): Record<string, MistakeReview> {
+  const existing = readLS<Record<string, MistakeReview> | null>(LS_MISTAKES, null);
+  if (existing && typeof existing === 'object') return existing;
+  // Seed initial spaced-repetition states across stages 0..3 with several due today
+  const journal = getJournalStorage();
+  const wrong = journal.filter((e) => e.outcome?.available && e.outcome.correct === false);
+  const today = todayIsoLocal();
+  const map: Record<string, MistakeReview> = {};
+  wrong.forEach((e, idx) => {
+    const stage = idx < 5 ? 0 : idx < 9 ? 1 : idx < 12 ? 2 : idx % 4;
+    // First ~7 wrong entries are already due (today or overdue) so Mistake Book is ready for review!
+    const dueDelta = idx < 4 ? -((idx % 3) + 1) : idx < 8 ? 0 : (idx % 5) + 1;
+    map[String(e.id)] = {
+      stage,
+      dueDate: shiftCalendarDays(today, dueDelta),
+      lastReviewedAt: stage > 0 ? new Date(Date.now() - (stage + 1) * 86_400_000).toISOString() : null,
+    };
+  });
+  writeLS(LS_MISTAKES, map);
+  return map;
+}
+
+function getCoachHistoryStorage(): CoachHistoryItem[] {
+  const existing = readLS<CoachHistoryItem[] | null>(LS_COACH_HISTORY, null);
+  if (existing && Array.isArray(existing)) return existing;
+  const seeded = seedDefaultCoachHistory(getJournalStorage());
+  writeLS(LS_COACH_HISTORY, seeded);
+  return seeded;
+}
+
+function synthesizeNewsMinuteBars(
+  store: MockMarketStore,
+  code: string,
+  date: string,
+  actualPct: number,
+  catalystMinute: string
+): Bar[] {
+  const rows = store.getDailyRows(code);
+  const row = rows.find((r) => r.date === date) ?? rows[rows.length - 1];
+  const preClose = row.preClose ?? row.open;
+  const targetClose = round2(preClose * (1 + actualPct / 100));
+  const times = getAShareMinuteTimes();
+  const catIdxRaw = times.findIndex((t) => t >= catalystMinute);
+  const catIdx = catIdxRaw >= 0 ? catIdxRaw : 10;
+  const rng = mulberry32(
+    code.split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 19) ^
+      date.split('').reduce((a, c) => a * 17 + c.charCodeAt(0), 23)
+  );
+
+  const isUp = actualPct >= 0;
+  const isPreMarket = catalystMinute <= '09:35';
+  const startPrice = isPreMarket
+    ? round2(preClose * (1 + (actualPct / 100) * 0.35))
+    : round2(preClose * (1 + (rng() - 0.5) * 0.014));
+  const bars: Bar[] = [];
+  let px = startPrice;
+  const baseVol = Math.max(400, Math.round((row.volume / times.length) / 100) * 100);
+
+  for (let i = 0; i < times.length; i++) {
+    const open = px;
+    let close: number;
+    let volMult = 0.75 + rng() * 0.7;
+    if (i < catIdx) {
+      // Quiet consolidation before catalyst
+      const drift = (preClose * (1 + (isUp ? 0.008 : -0.008)) - open) * 0.04;
+      close = round2(open + drift + (rng() - 0.5) * preClose * 0.003);
+    } else if (i < Math.min(times.length - 1, catIdx + 28)) {
+      // Sharp impulse right after catalyst!
+      const prog = (i - catIdx + 1) / Math.max(1, Math.min(28, times.length - catIdx));
+      const rampTarget = open + (targetClose - open) * Math.min(1, prog * 0.42 + 0.14);
+      close = round2(rampTarget + (rng() - 0.5) * preClose * 0.003);
+      volMult = 2.6 + rng() * 2.2;
+    } else {
+      // Hold near targetClose (or sealed limit)
+      const pull = (targetClose - open) * 0.18;
+      close = round2(open + pull + (rng() - 0.5) * preClose * (Math.abs(actualPct) >= 9.9 ? 0.0005 : 0.0022));
+      volMult = Math.abs(actualPct) >= 9.9 ? 0.35 + rng() * 0.3 : 0.85 + rng() * 0.65;
+    }
+    if (i === times.length - 1) close = targetClose;
+    const spread = Math.abs(close - open) * 0.35 + preClose * 0.0012 * rng();
+    const high = round2(Math.max(open, close) + spread);
+    const low = round2(Math.min(open, close) - spread);
+    const volume = Math.max(100, Math.round((baseVol * volMult) / 100) * 100);
+    bars.push({
+      t: shanghaiToMs(date, times[i]),
+      open,
+      high,
+      low,
+      close,
+      volume,
+      amount: Math.round(volume * ((open + high + low + close) / 4)),
+      preClose,
+    });
+    px = close;
+  }
+  return bars;
 }
 
 function seedDefaultCheckins(): PhaseCheckin[] {
@@ -860,6 +1062,9 @@ function getJournalStorage(): JournalEntry[] {
 }
 
 function computeJournalOutcome(entry: JournalEntry): JournalOutcome {
+  if (entry.mode === 'news' && entry.outcome) {
+    return entry.outcome;
+  }
   const store = getStore();
   const rows = store.getDailyRows(entry.code);
   const idx = rows.findIndex((r) => r.date === entry.stepDate);
@@ -1042,6 +1247,9 @@ export const mockApi = {
 
   async setSettings(patch: SettingsPatch): Promise<Settings> {
     const cur = getInitialSettings();
+    if (patch.upColor !== undefined && patch.upColor !== 'red') {
+      throw new Error('A 股上涨颜色固定为 red');
+    }
     if (patch.dataDir !== undefined && patch.dataDir !== null) {
       const trimmed = patch.dataDir.trim();
       if (!trimmed || trimmed.includes('invalid') || trimmed.includes('错误')) {
@@ -1049,7 +1257,14 @@ export const mockApi = {
       }
       patch = { ...patch, dataDir: trimmed };
     }
-    const next: Settings = { ...cur, ...patch };
+    const nextCoach = patch.coach
+      ? {
+          enabled: patch.coach.enabled ?? cur.coach?.enabled ?? false,
+          baseUrl: patch.coach.baseUrl ?? cur.coach?.baseUrl ?? DEFAULT_COACH_SETTINGS.baseUrl,
+          model: patch.coach.model ?? cur.coach?.model ?? DEFAULT_COACH_SETTINGS.model,
+        }
+      : cur.coach ?? DEFAULT_COACH_SETTINGS;
+    const next: Settings = { ...cur, ...patch, coach: nextCoach };
     writeLS(LS_SETTINGS, next);
     return next;
   },
@@ -1057,11 +1272,16 @@ export const mockApi = {
   async getMeta(): Promise<MetaInfo> {
     const store = getStore();
     const settings = getInitialSettings();
+    const lastDay = store.tradingDays[store.tradingDays.length - 1];
     return {
       dataDir: settings.dataDir ?? '/mock/kdojo-store',
-      dailyRange: [store.tradingDays[0], store.tradingDays[store.tradingDays.length - 1]],
-      minuteRange: [store.minuteStartDate, store.tradingDays[store.tradingDays.length - 1]],
+      dailyRange: [store.tradingDays[0], lastDay],
+      minuteRange: [store.minuteStartDate, lastDay],
       symbolCount: MOCK_STOCKS.length,
+      extras: {
+        themes: { start: '2019-01-02', end: lastDay },
+        news: { days: 120, start: store.minuteStartDate, end: lastDay },
+      },
     };
   },
 
@@ -1284,7 +1504,7 @@ export const mockApi = {
     return result.sort((a, b) => a.start.localeCompare(b.start));
   },
 
-  async getLadder(date: string): Promise<LadderStock[]> {
+  async getLadder(date: string, revealReasons = true, asOf?: string): Promise<LadderStock[]> {
     const store = getStore();
     let idx = store.tradingDays.indexOf(date);
     if (idx < 0) {
@@ -1298,6 +1518,17 @@ export const mockApi = {
     }
     if (idx < 0) return [];
     const targetDate = store.tradingDays[idx];
+    const hasThemes = targetDate >= '2019-01-02' && (!asOf || asOf >= `${date} 15:00:00`);
+
+    const attachThemes = (code: string) => {
+      if (!hasThemes) return {};
+      const plates = getStockPlates(code, revealReasons);
+      const reason = revealReasons ? getStockReason(code) : undefined;
+      return {
+        ...(plates.length > 0 ? { plates } : {}),
+        ...(reason ? { reason } : {}),
+      };
+    };
 
     const list: LadderStock[] = [];
     for (const stock of MOCK_STOCKS) {
@@ -1314,23 +1545,24 @@ export const mockApi = {
           amount: row.amount,
           turnover: row.turnover ?? 3.2,
           circMv: Math.round(stock.circSharesYi * 1e8 * row.close),
+          ...attachThemes(stock.code),
         });
       }
     }
 
     // Ensure every day has at least a few realistic ladder entries for demo richness
-    if (list.length < 5) {
+    if (list.length < 7) {
       const rng = mulberry32(idx * 7919 + 42);
       const used = new Set(list.map((x) => x.code));
       const candidates = MOCK_STOCKS.filter((s) => !used.has(s.code));
-      const need = Math.min(candidates.length, 6 - list.length);
+      const need = Math.min(candidates.length, 8 - list.length);
       for (let k = 0; k < need; k++) {
-        const s = candidates[(idx + k * 3) % candidates.length];
+        const s = candidates[(idx + k * 2) % candidates.length];
         if (used.has(s.code)) continue;
         used.add(s.code);
         const row = store.getDailyRows(s.code)[idx];
         const isBroken = k === need - 1;
-        const board = isBroken ? 0 : k === 0 ? Math.min(4, 2 + Math.floor(rng() * 3)) : 1;
+        const board = isBroken ? 0 : k === 0 ? Math.min(4, 2 + Math.floor(rng() * 3)) : k === 1 ? 2 : 1;
         const limPct = limitPctForBoard(s.board) * 100;
         list.push({
           code: s.code,
@@ -1342,12 +1574,318 @@ export const mockApi = {
           amount: row ? row.amount : Math.round((4 + rng() * 20) * 1e8),
           turnover: row ? row.turnover ?? 5.5 : round2(3 + rng() * 12),
           circMv: row ? Math.round(s.circSharesYi * 1e8 * row.close) : Math.round(s.circSharesYi * 1e8 * s.basePrice),
+          ...attachThemes(s.code),
         });
       }
     }
 
-    void targetDate;
-    return list.sort((a, b) => b.board - a.board || b.amount - a.amount);
+    return list.sort((a, b) => b.board - a.board || (b.amount ?? 0) - (a.amount ?? 0));
+  },
+
+  async getThemes(date: string, asOf?: string): Promise<ThemeItem[]> {
+    if (date < '2019-01-02') return [];
+    const ladder = await mockApi.getLadder(date, true, asOf);
+    const limitUps = ladder.filter((s) => s.isLimitUp);
+    const groups = new Map<
+      string,
+      {
+        plate: string;
+        stocks: Array<{ code: string; name: string; board: number; firstLimitTime: string }>;
+        reasonCounts: Map<string, number>;
+      }
+    >();
+
+    const rng = mulberry32(date.split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 17));
+    const slotTimes = ['09:30', '09:33', '09:38', '09:45', '09:56', '10:12', '10:28', '11:04', '13:18', '14:06'];
+
+    for (const [idx, st] of limitUps.entries()) {
+      const plates = st.plates ?? [];
+      const firstLimitTime = slotTimes[(idx + Math.floor(rng() * 3)) % slotTimes.length];
+      for (const pl of plates) {
+        let g = groups.get(pl.name);
+        if (!g) {
+          g = { plate: pl.name, stocks: [], reasonCounts: new Map() };
+          groups.set(pl.name, g);
+        }
+        g.stocks.push({
+          code: st.code,
+          name: st.name,
+          board: st.board,
+          firstLimitTime,
+        });
+        if (pl.reason) {
+          g.reasonCounts.set(pl.reason, (g.reasonCounts.get(pl.reason) ?? 0) + 1);
+        }
+      }
+    }
+
+    const result: ThemeItem[] = [];
+    for (const g of groups.values()) {
+      const sorted = [...g.stocks].sort(
+        (a, b) => b.board - a.board || a.firstLimitTime.localeCompare(b.firstLimitTime)
+      );
+      let topReason: string | undefined;
+      let maxR = 0;
+      for (const [r, cnt] of g.reasonCounts.entries()) {
+        if (cnt > maxR) {
+          maxR = cnt;
+          topReason = r;
+        }
+      }
+      result.push({
+        plate: g.plate,
+        count: g.stocks.length,
+        maxBoard: sorted[0]?.board ?? 1,
+        leaders: sorted.slice(0, 3),
+        reason: topReason,
+      });
+    }
+    return result.sort((a, b) => b.count - a.count || b.maxBoard - a.maxBoard);
+  },
+
+  async getNews(params: {
+    start: string;
+    end: string;
+    limit?: number;
+    query?: string;
+  }): Promise<NewsItem[]> {
+    const store = getStore();
+    const startDate = params.start.slice(0, 10);
+    const endDate = params.end.slice(0, 10);
+    const minNewsDate = store.minuteStartDate;
+    const maxNewsDate = store.tradingDays[store.tradingDays.length - 1];
+
+    // Only days covered by mock extras.news window have news (earlier days return [] to demo empty state!)
+    const candidateDays = store.tradingDays.filter(
+      (d) =>
+        d >= minNewsDate &&
+        d <= maxNewsDate &&
+        d >= startDate &&
+        d <= shiftCalendarDays(endDate, 2)
+    );
+
+    const seenIds = new Set<string>();
+    const all: NewsItem[] = [];
+    for (const d of candidateDays) {
+      const idx = store.tradingDays.indexOf(d);
+      const prevD = idx > 0 ? store.tradingDays[idx - 1] : shiftCalendarDays(d, -1);
+      const hash = d.split('').reduce((a, c) => a * 13 + c.charCodeAt(0), 5);
+      const items = generateTelegraphsForDay(prevD, d, hash);
+      for (const it of items) {
+        if (seenIds.has(it.id)) continue;
+        if (it.time >= params.start && it.time <= params.end) {
+          seenIds.add(it.id);
+          all.push(it);
+        }
+      }
+    }
+
+    const q = params.query?.trim().toLowerCase();
+    const filtered = q
+      ? all.filter(
+          (it) => it.title.toLowerCase().includes(q) || it.content.toLowerCase().includes(q)
+        )
+      : all;
+
+    filtered.sort((a, b) => b.time.localeCompare(a.time));
+    const lim = params.limit ?? 120;
+    return filtered.slice(0, lim);
+  },
+
+  async newsQuizRandom(kind: NewsQuizKind = 'any'): Promise<NewsQuiz> {
+    const store = getStore();
+    const pool =
+      kind === 'any'
+        ? NEWS_QUIZ_SCENARIOS
+        : NEWS_QUIZ_SCENARIOS.filter((s) => s.kind === kind);
+    const list = pool.length > 0 ? pool : NEWS_QUIZ_SCENARIOS;
+    const scenario = list[newsQuizRoundRobin % list.length];
+    newsQuizRoundRobin++;
+
+    const days = store.tradingDays;
+    const dayIdx = Math.max(
+      days.indexOf(store.minuteStartDate) + 2,
+      Math.min(days.length - 3, days.length - scenario.dayOffsetFromEnd)
+    );
+    const date = days[dayIdx];
+    const prevDate = days[Math.max(0, dayIdx - 1)];
+    const quizId = `nq-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+
+    const built = scenario.items.map((it, idx) => ({
+      id: `${Date.now()}${String(idx + 1).padStart(2, '0')}`,
+      time: `${it.dayOffset === -1 ? prevDate : date} ${it.hms}`,
+      title: it.title,
+      content: it.content.slice(0, 300),
+      level: it.level,
+      isCatalyst: it.isCatalyst,
+    }));
+
+    // Deterministic Fisher-Yates shuffle
+    const rng = mulberry32(
+      quizId.split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 97)
+    );
+    for (let i = built.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [built[i], built[j]] = [built[j], built[i]];
+    }
+
+    const correctIds = built.filter((b) => b.isCatalyst).map((b) => b.id);
+    const publicItems: NewsQuizItem[] = built.map(({ id, time, title, content }) => ({
+      id,
+      time,
+      title,
+      content,
+    }));
+
+    activeNewsQuizzes.set(quizId, {
+      quizId,
+      date,
+      prevDate,
+      scenario,
+      items: publicItems,
+      correctIds,
+    });
+
+    return {
+      quizId,
+      date,
+      code: scenario.code,
+      name: scenario.name,
+      items: publicItems,
+    };
+  },
+
+  async newsQuizAnswer(params: NewsQuizAnswerInput): Promise<NewsQuizAnswerResult> {
+    const store = getStore();
+    const quiz = activeNewsQuizzes.get(params.quizId);
+    if (!quiz) {
+      throw new Error('该新闻辨析题已过期，请点击“换一题”重新出题');
+    }
+
+    const correctSet = new Set(quiz.correctIds);
+    const pickedCorrect = params.picks.filter((id) => correctSet.has(id));
+    const falsePicks = params.picks.filter((id) => !correctSet.has(id));
+    const actualUp = quiz.scenario.actualPct >= 0;
+    const directionCorrect = (params.direction === 'up') === actualUp;
+
+    const bars = synthesizeNewsMinuteBars(
+      store,
+      quiz.scenario.code,
+      quiz.date,
+      quiz.scenario.actualPct,
+      quiz.scenario.catalystMinute
+    );
+
+    const markers: NewsMinuteMarker[] = quiz.items
+      .map((it) => ({
+        id: it.id,
+        time: it.time,
+        t: Date.parse(`${it.time.replace(' ', 'T')}+08:00`),
+      }))
+      .sort((first, second) => first.t - second.t);
+
+    // Write journal_add entry (mode = 'news')
+    const confidence = params.strength === 1 ? 2 : params.strength === 2 ? 3 : 5;
+    const list = getJournalStorage();
+    const nextId = list.reduce((m, e) => Math.max(m, e.id), 0) + 1;
+    const snap = store.sentimentByDate.get(quiz.date) ?? null;
+    const newEntry: JournalEntry = {
+      id: nextId,
+      quizId: quiz.quizId,
+      mode: 'news',
+      code: quiz.scenario.code,
+      name: quiz.scenario.name,
+      date: quiz.date,
+      stepDate: quiz.date,
+      action: params.direction === 'up' ? 'buy' : 'sell',
+      confidence,
+      note: params.note?.trim() ?? '',
+      tags: ['news'],
+      picks: [...params.picks],
+      correctIds: [...quiz.correctIds],
+      actualPct: quiz.scenario.actualPct,
+      directionCorrect,
+      createdAt: new Date().toISOString(),
+      sentimentSnapshot: snap,
+      outcome: {
+        available: true,
+        nextDate: quiz.date,
+        entryPrice: bars[0]?.open ?? null,
+        executionTime: '当日收盘',
+        nextOpen: bars[0]?.open ?? null,
+        nextClose: bars[bars.length - 1]?.close ?? null,
+        nextOpenRet: quiz.scenario.actualPct,
+        nextCloseRet: quiz.scenario.actualPct,
+        correct: directionCorrect,
+      },
+    };
+    writeLS(LS_JOURNAL, [newEntry, ...list]);
+
+    activeNewsQuizzes.delete(params.quizId);
+
+    // If wrong, initialize stage 0 in mistake book
+    if (!directionCorrect) {
+      const mMap = getMistakesReviewMap();
+      mMap[String(nextId)] = {
+        stage: 0,
+        dueDate: shiftCalendarDays(todayIsoLocal(), 1),
+        lastReviewedAt: null,
+      };
+      writeLS(LS_MISTAKES, mMap);
+    }
+
+    return {
+      correctIds: quiz.correctIds,
+      pickedCorrect,
+      falsePicks,
+      directionCorrect,
+      actualPct: quiz.scenario.actualPct,
+      reason: quiz.scenario.reason,
+      plates: quiz.scenario.plates,
+      minute: {
+        bars,
+        markers,
+      },
+      journalId: nextId,
+    };
+  },
+
+  async newsStats(): Promise<NewsStats> {
+    let selectedCount = 0;
+    let correctCount = 0;
+    const history = getJournalStorage()
+      .filter((entry) => entry.mode === 'news')
+      .sort((first, second) => first.createdAt.localeCompare(second.createdAt) || first.id - second.id)
+      .map((entry) => {
+        const picks = entry.picks ?? [];
+        const correctIds = new Set(entry.correctIds ?? []);
+        const hits = picks.filter((id) => correctIds.has(id)).length;
+        selectedCount += picks.length;
+        correctCount += hits;
+        return {
+          id: entry.id,
+          quizId: entry.quizId ?? undefined,
+          date: entry.date,
+          code: entry.code,
+          hit: hits > 0,
+          precision: picks.length > 0 ? hits / picks.length : 0,
+          directionCorrect: entry.directionCorrect ?? false,
+          createdAt: entry.createdAt,
+        };
+      });
+    const n = history.length;
+    if (n === 0) {
+      return { quizzes: 0, hitRate: 0, precision: 0, directionAccuracy: 0, recent: [] };
+    }
+    const hits = history.filter((h) => h.hit).length;
+    const dirOk = history.filter((h) => h.directionCorrect).length;
+    return {
+      quizzes: n,
+      hitRate: hits / n,
+      precision: selectedCount > 0 ? correctCount / selectedCount : 0,
+      directionAccuracy: dirOk / n,
+      recent: history.slice(-20),
+    };
   },
 
   async getTradingDays(start: string, end: string): Promise<string[]> {
@@ -1515,17 +2053,133 @@ export const mockApi = {
       byMonth[k] = makeBucket(items);
     }
 
+    const calibration: CalibrationBucket[] = [1, 2, 3, 4, 5].map((lv) => {
+      const b = byConfidence[String(lv)] ?? { count: 0, evaluated: 0, correct: 0, accuracy: null };
+      return {
+        confidence: lv,
+        count: b.count,
+        evaluated: b.evaluated,
+        correct: b.correct,
+        accuracy: b.accuracy,
+      };
+    });
+
     return {
       total: makeBucket(list),
       byMode,
       byAction,
       bySentiment,
       byConfidence,
+      calibration,
       byPool,
       byPhase,
       byRole,
       byMonth,
     };
+  },
+
+  async mistakesList(due = false): Promise<MistakeEntry[]> {
+    const journal = getJournalStorage();
+    const revMap = getMistakesReviewMap();
+    const today = todayIsoLocal();
+    let changed = false;
+
+    const result: MistakeEntry[] = [];
+    for (const e of journal) {
+      if (!e.outcome?.available || e.outcome.correct !== false) continue;
+      let rev = revMap[String(e.id)];
+      if (!rev) {
+        const createdDay = (e.createdAt || today).slice(0, 10);
+        rev = {
+          stage: 0,
+          dueDate: shiftCalendarDays(createdDay, 1),
+          lastReviewedAt: null,
+        };
+        revMap[String(e.id)] = rev;
+        changed = true;
+      }
+      if (due && rev.dueDate > today) continue;
+      result.push({ ...e, review: rev });
+    }
+    if (changed) writeLS(LS_MISTAKES, revMap);
+
+    return result.sort(
+      (a, b) => a.review.dueDate.localeCompare(b.review.dueDate) || a.review.stage - b.review.stage
+    );
+  },
+
+  async mistakeReview(id: number, correct: boolean): Promise<MistakeReview> {
+    const revMap = getMistakesReviewMap();
+    const cur = revMap[String(id)] ?? {
+      stage: 0,
+      dueDate: todayIsoLocal(),
+      lastReviewedAt: null,
+    };
+    const nextStage = correct ? Math.min(4, cur.stage + 1) : 0;
+    const days = MISTAKE_INTERVAL_DAYS[nextStage] ?? 1;
+    const next: MistakeReview = {
+      stage: nextStage,
+      dueDate: shiftCalendarDays(todayIsoLocal(), days),
+      lastReviewedAt: new Date().toISOString(),
+    };
+    revMap[String(id)] = next;
+    writeLS(LS_MISTAKES, revMap);
+    return next;
+  },
+
+  async coachSetKey(key: string): Promise<{ ok: boolean; saved: boolean }> {
+    // SECURITY: Never store the raw API key string anywhere in frontend/localStorage!
+    const has = Boolean(key && key.trim().length > 0);
+    writeLS(LS_COACH_HAS_KEY, has);
+    return { ok: true, saved: has };
+  },
+
+  async coachHasKey(): Promise<boolean> {
+    return readLS<boolean>(LS_COACH_HAS_KEY, false);
+  },
+
+  async coachReview(entryIds: number[], refresh = false): Promise<CoachReviewResult> {
+    const settings = getInitialSettings();
+    const hasKey = readLS<boolean>(LS_COACH_HAS_KEY, false);
+    if (!settings.coach?.enabled) {
+      throw new Error('请先在设置中启用 AI 复盘教练');
+    }
+    if (!hasKey) {
+      throw new Error('请先在设置中保存 AI 教练 API Key');
+    }
+
+    const sortedIds = Array.from(new Set(entryIds.map(Number).filter((n) => !Number.isNaN(n)))).sort(
+      (a, b) => a - b
+    );
+    const cacheKey = sortedIds.join(',');
+    const history = getCoachHistoryStorage();
+    const cached = history.find((h) => (h.key ?? h.entryIds.join(',')) === cacheKey);
+    if (cached && !refresh) {
+      return { markdown: cached.markdown };
+    }
+
+    // Small realistic delay so loading UI is visibly demonstrated
+    await new Promise((r) => window.setTimeout(r, 380));
+
+    const allJournal = getJournalStorage();
+    const targetEntries = sortedIds
+      .map((id) => allJournal.find((e) => e.id === id))
+      .filter((e): e is JournalEntry => Boolean(e));
+
+    const markdown = buildMockCoachReview(targetEntries);
+    const item: CoachHistoryItem = {
+      key: cacheKey,
+      entryIds: sortedIds,
+      markdown,
+      createdAt: new Date().toISOString(),
+      model: settings.coach.model || DEFAULT_COACH_SETTINGS.model,
+    };
+    writeLS(LS_COACH_HISTORY, [item, ...history.filter((entry) => entry.key !== cacheKey)]);
+    return { markdown };
+  },
+
+  async coachHistory(limit = 100): Promise<CoachHistoryItem[]> {
+    return getCoachHistoryStorage().slice(0, limit);
   },
 
   async trainingGet(): Promise<TrainingData> {

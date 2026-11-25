@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
+  BookMarked,
   Check,
   Columns2,
   Eye,
@@ -13,9 +14,10 @@ import {
   RotateCcw,
   Scissors,
   StepForward,
+  Tag,
   X,
 } from 'lucide-preact';
-import type { ChartPeriod, JournalAction, SentimentPhase, StockRole } from '../api/types';
+import type { ChartPeriod, JournalAction, SentimentPhase, StockPlate, StockRole } from '../api/types';
 import type { BlindSession, ReplaySession } from '../state/types';
 import {
   ACTION_LABELS,
@@ -61,6 +63,7 @@ interface ReplayBarProps {
   ) => void;
   onReplayChangeLotSize: (shares: number) => void;
   // Blind Test handlers
+  blindPlates?: StockPlate[];
   blindConfidence: number;
   onChangeBlindConfidence: (c: number) => void;
   blindPhase: SentimentPhase | undefined;
@@ -112,6 +115,7 @@ export function ReplayBar({
   onReplayExit,
   onReplayTrade,
   onReplayChangeLotSize,
+  blindPlates = [],
   blindConfidence,
   onChangeBlindConfidence,
   blindPhase,
@@ -459,8 +463,34 @@ export function ReplayBar({
             <EyeOff size={12} strokeWidth={1.9} />
             {isDaily ? '日线盲测' : '分时盲测'}
           </span>
+          {blind.mistakeReview && (
+            <span class="badge badge-warn" data-testid="blind-mistake-badge">
+              <BookMarked size={10} strokeWidth={2} />
+              错题复习 · Stage {blind.mistakeReview.stage}
+            </span>
+          )}
           {isStage3Blind && <span class="badge badge-warn">阶段 3 训练</span>}
           {blind.tags?.includes('stage4') && <span class="badge badge-board">阶段 4 训练</span>}
+          {!blind.revealed && blind.hideThemes ? (
+            <span class="badge badge-muted">隐藏题材</span>
+          ) : (
+            blindPlates.length > 0 && (
+              <span class="theme-pills-wrap" data-testid="blind-bar-themes">
+                {blindPlates.slice(0, 2).map((pl) => (
+                  <span
+                    key={pl.name}
+                    class="theme-pill theme-pill-xs"
+                    {...(blind.revealed && pl.reason
+                      ? tip(`${pl.name}：${pl.reason}`, undefined, 'top')
+                      : tip('盲测揭晓后显示题材归因', undefined, 'top'))}
+                  >
+                    <Tag size={9} strokeWidth={2} />
+                    {pl.name}
+                  </span>
+                ))}
+              </span>
+            )
+          )}
           <span class="badge badge-muted mono">
             {blind.revealed
               ? `${blind.name} (${blind.code}) · ${blind.cursorDate}${

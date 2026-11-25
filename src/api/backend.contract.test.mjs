@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { extname } from 'node:path';
+import { test } from 'node:test';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && context.parentURL?.endsWith('.ts') && !extname(specifier)) {
+      return nextResolve(new URL(`${specifier}.ts`, context.parentURL).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { backend } = await import('./backend.ts');
+
+test('Tauri 参数保留 false/null，settings 只发送白名单字段', async () => {
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (command, args) => {
+        calls.push({ command, args });
+        return { ok: true, saved: true };
+      },
+    },
+  };
+
+  const asOf = '2026-11-20 14:59:59';
+  await backend.getLadder('2026-11-20', false, asOf);
+  await backend.getThemes('2026-11-20', asOf);
+  await backend.mistakesList(false);
+  await backend.mistakeReview(42, false);
+  await backend.coachReview([42], true);
+  await backend.coachReview([42], false);
+  await backend.coachReview([42]);
+  await backend.coachHistory(2);
+  assert.deepEqual(calls, [
+    { command: 'get_ladder', args: { date: '2026-11-20', revealReasons: false, asOf } },
+    { command: 'get_themes', args: { date: '2026-11-20', asOf } },
+    { command: 'mistakes_list', args: { due: false } },
+    { command: 'mistake_review', args: { id: 42, correct: false } },
+    { command: 'coach_review', args: { entryIds: [42], refresh: true } },
+    { command: 'coach_review', args: { entryIds: [42], refresh: false } },
+    { command: 'coach_review', args: { entryIds: [42] } },
+    { command: 'coach_history', args: { limit: 2 } },
+  ]);
+
+  await backend.setSettings({
+    dataDir: null,
+    theme: 'light',
+    apiKey: 'synthetic-field-that-must-be-dropped',
+    extra: true,
+    coach: { enabled: false, apiKey: 'synthetic-field-that-must-be-dropped', key: 'discard' },
+  });
+  assert.deepEqual(calls.at(-1), {
+    command: 'set_settings',
+    args: { patch: { dataDir: null, theme: 'light', coach: { enabled: false } } },
+  });
+});
+
+test('新闻 ID 保持字符串，journalId 与复习 ID 保持数字，返回字段不丢失', async () => {
+  const newsId = '9007199254740993';
+  const marker = { id: newsId, time: '2026-11-20 09:45:17', t: 1795139117000 };
+  const answer = {
+    journalId: 42,
+    correctIds: [newsId],
+    pickedCorrect: [newsId],
+    falsePicks: [],
+    directionCorrect: true,
+    actualPct: 10,
+    minute: { bars: [], markers: [marker] },
+  };
+  const recent = {
+    id: 42, quizId: 'quiz', date: '2026-11-20', code: '000001.SZ',
+    hit: true, precision: 1, directionCorrect: true, createdAt: '2026-11-25T08:00:00Z',
+  };
+  const history = [{ key: '42', entryIds: [42], model: 'test', markdown: 'review', createdAt: recent.createdAt }];
+  const responses = {
+    news_quiz_answer: answer,
+    news_stats: { quizzes: 1, hitRate: 1, precision: 1, directionAccuracy: 1, recent: [recent] },
+    coach_history: history,
+    coach_has_key: false,
+    coach_set_key: { ok: true, saved: false },
+    mistake_review: { stage: 0, dueDate: '2026-11-26', lastReviewedAt: null },
+    get_meta: { extras: { themes: null, news: null, error: 'fixture error' } },
+    journal_stats: { calibration: [{ confidence: 1, count: 0, evaluated: 0, correct: 0, accuracy: null }] },
+  };
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (command, args) => {
+        calls.push({ command, args });
+        return responses[command];
+      },
+    },
+  };
+
+  assert.deepEqual(await backend.newsQuizAnswer({ quizId: 'quiz', picks: [newsId], direction: 'up', strength: 3 }), answer);
+  assert.deepEqual(calls[0], {
+    command: 'news_quiz_answer',
+    args: { quizId: 'quiz', picks: [newsId], direction: 'up', strength: 3, note: undefined },
+  });
+  assert.deepEqual(await backend.newsStats(), responses.news_stats);
+  assert.deepEqual(await backend.coachHistory(), history);
+  assert.equal(await backend.coachHasKey(), false);
+  assert.deepEqual(await backend.coachSetKey(''), responses.coach_set_key);
+  assert.deepEqual(await backend.mistakeReview(42, false), responses.mistake_review);
+  assert.deepEqual(await backend.getMeta(), responses.get_meta);
+  assert.deepEqual(await backend.journalStats(), responses.journal_stats);
+});
+
+test('mock 与真实契约一致：15:00 边界、题目字段、标记、统计和单次提交', async () => {
+  const storage = new Map();
+  globalThis.window = {
+    location: { search: '' },
+    setTimeout,
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+  };
+  const date = '2026-11-20';
+  const before = await backend.getLadder(date, true, `${date} 14:59:59`);
+  assert.ok(before.length > 0);
+  assert.ok(before.every((stock) => !('plates' in stock) && !('reason' in stock)));
+  assert.deepEqual(await backend.getThemes(date, `${date} 14:59:59`), []);
+  assert.deepEqual(await backend.getThemes(date, '2026-11-19 15:00:00'), []);
+  const closed = await backend.getLadder(date, true, `${date} 15:00:00`);
+  assert.ok(closed.some((stock) => stock.plates?.length && stock.reason));
+  const hidden = await backend.getLadder(date, false, `${date} 15:00:00`);
+  assert.ok(hidden.some((stock) => stock.plates?.length));
+  assert.ok(hidden.every((stock) => !stock.reason && stock.plates?.every((plate) => !plate.reason)));
+  assert.ok((await backend.getThemes(date, `${date} 15:00:00`)).length > 0);
+
+  const quiz = await backend.newsQuizRandom('surge');
+  assert.ok(quiz.items.every((item) => /^\d+$/.test(item.id) && !('level' in item)));
+  const input = { quizId: quiz.quizId, picks: [quiz.items[0].id], direction: 'up', strength: 3 };
+  const answer = await backend.newsQuizAnswer(input);
+  assert.equal(typeof answer.journalId, 'number');
+  assert.equal(answer.minute.markers.length, quiz.items.length);
+  assert.ok(answer.minute.markers.every((marker) => marker.t === Date.parse(`${marker.time.replace(' ', 'T')}+08:00`)));
+  await assert.rejects(backend.newsQuizAnswer(input), /已过期/);
+  const stats = await backend.newsStats();
+  assert.equal(stats.recent.at(-1).id, answer.journalId);
+  const entries = (await backend.journalList()).filter((entry) => entry.mode === 'news');
+  const selected = entries.reduce((total, entry) => total + entry.picks.length, 0);
+  const correct = entries.reduce((total, entry) => total + entry.picks.filter((id) => entry.correctIds.includes(id)).length, 0);
+  assert.equal(stats.precision, correct / selected);
+  await backend.journalDelete(answer.journalId);
+  assert.equal((await backend.newsStats()).quizzes, stats.quizzes - 1);
+
+  await backend.setSettings({ coach: { enabled: true, baseUrl: 'https://example.invalid/v1', model: 'test' } });
+  await backend.setSettings({ coach: { enabled: false } });
+  assert.equal((await backend.getSettings()).coach.model, 'test');
+  await backend.setSettings({ coach: { enabled: true } });
+  assert.deepEqual(await backend.coachSetKey('synthetic-mock-only'), { ok: true, saved: true });
+  const entryIds = [entries[1].id];
+  const initial = await backend.coachReview(entryIds);
+  assert.deepEqual(await backend.coachReview(entryIds), initial);
+  await backend.coachReview(entryIds, true);
+  const history = await backend.coachHistory(1);
+  assert.equal(history.length, 1);
+  assert.deepEqual(history[0].entryIds, entryIds);
+  assert.equal((await backend.coachHistory()).filter((item) => item.key === history[0].key).length, 1);
+  assert.ok([...storage.values()].every((value) => !value.includes('synthetic-mock-only')));
+});

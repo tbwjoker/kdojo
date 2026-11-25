@@ -86,7 +86,7 @@ struct MonthIndex {
 }
 
 pub struct Engine {
-    connection: Connection,
+    pub(crate) connection: Connection,
     store: PathBuf,
     daily_files: Vec<PathBuf>,
     symbols: BTreeMap<String, Symbol>,
@@ -274,6 +274,7 @@ impl Engine {
             daily_range,
             minute_range,
             symbol_count: symbols.len(),
+            extras: crate::extras::load(&connection, &store)?,
         };
         Ok(Self {
             connection,
@@ -292,7 +293,11 @@ impl Engine {
         self.meta.clone()
     }
 
-    fn symbol(&self, code: &str) -> Result<&Symbol> {
+    pub(crate) fn has_trading_day(&self, date: &str) -> bool {
+        self.sentiments.contains_key(date)
+    }
+
+    pub(crate) fn symbol(&self, code: &str) -> Result<&Symbol> {
         valid_code(code)?;
         self.symbols
             .get(code)
@@ -457,7 +462,7 @@ impl Engine {
         Ok(bars)
     }
 
-    fn minute_day(&mut self, code: &str, date: &str) -> Result<Vec<Bar>> {
+    pub(crate) fn minute_day(&mut self, code: &str, date: &str) -> Result<Vec<Bar>> {
         let date = day(date)?;
         let bars = self.minute_month(code, &date.format("%Y-%m").to_string())?;
         let start = timestamp(date, 0, 0);
@@ -668,7 +673,7 @@ impl Engine {
     }
 
     pub fn snapshot(&self, mode: &str, date: &str) -> Option<Sentiment> {
-        if mode == "minute" {
+        if matches!(mode, "minute" | "news") {
             self.sentiments
                 .range(..date.to_owned())
                 .next_back()
@@ -679,6 +684,15 @@ impl Engine {
     }
 
     pub fn ladder(&self, date: &str) -> Result<Vec<LadderEntry>> {
+        self.ladder_visible(date, true, None)
+    }
+
+    pub fn ladder_visible(
+        &self,
+        date: &str,
+        reveal_reasons: bool,
+        as_of: Option<&str>,
+    ) -> Result<Vec<LadderEntry>> {
         day(date)?;
         if !self.sentiments.contains_key(date) {
             return Err("交易日不存在".into());
@@ -696,6 +710,8 @@ impl Engine {
                     amount: finite(row, 5)?,
                     turnover: finite(row, 6)?,
                     circ_mv: finite(row, 7)?,
+                    plates: None,
+                    reason: None,
                 })
             })
             .map_err(data_error)?;
@@ -704,6 +720,29 @@ impl Engine {
             .map_err(data_error)?;
         for row in &mut rows {
             row.name = self.symbol(&row.code)?.name.clone();
+        }
+        if crate::extras::after_close(date, as_of)? {
+            let themes = self.theme_records(date)?;
+            for row in &mut rows {
+                if let Some(theme) = themes.get(&row.code) {
+                    row.plates = Some(
+                        theme
+                            .plates
+                            .iter()
+                            .cloned()
+                            .map(|mut plate| {
+                                if !reveal_reasons {
+                                    plate.reason = None;
+                                }
+                                plate
+                            })
+                            .collect(),
+                    );
+                    if reveal_reasons {
+                        row.reason = theme.reason.clone();
+                    }
+                }
+            }
         }
         Ok(rows)
     }
@@ -779,7 +818,7 @@ impl Engine {
         {
             return Err("个股地位应为 leader、follower、laggard 或 unknown".into());
         }
-        if !matches!(entry.mode.as_str(), "daily" | "minute" | "free")
+        if !matches!(entry.mode.as_str(), "daily" | "minute" | "free" | "news")
             || !matches!(entry.action.as_str(), "buy" | "sell" | "hold" | "flat")
             || !(1..=5).contains(&entry.confidence)
             || entry.note.chars().count() > 10000
