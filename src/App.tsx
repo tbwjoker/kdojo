@@ -13,7 +13,9 @@ import type {
   MetaInfo,
   QuizMode,
   QuizPool,
+  SentimentPhase,
   Settings,
+  StockRole,
   SymbolItem,
   WatchlistItem,
 } from './api/types';
@@ -31,7 +33,7 @@ import {
   ONBOARDING_STEPS,
   OnboardingTour,
 } from './components/OnboardingTour';
-import { ReplayBar } from './components/ReplayBar';
+import { ReplayBar, type JournalTagExtra } from './components/ReplayBar';
 import { RightPanel } from './components/RightPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
@@ -40,6 +42,7 @@ import { TopToolbar } from './components/TopToolbar';
 import { GuidePage } from './pages/GuidePage';
 import { SentimentPage } from './pages/SentimentPage';
 import { StatsPage } from './pages/StatsPage';
+import { TrainingPage } from './pages/TrainingPage';
 import type {
   AppView,
   BlindSession,
@@ -161,6 +164,8 @@ export default function App() {
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [manualJournalOpen, setManualJournalOpen] = useState(false);
+  const [manualJournalInitialRole, setManualJournalInitialRole] = useState<StockRole | undefined>(undefined);
+  const [sentimentFocusDate, setSentimentFocusDate] = useState<string | null>(null);
   const [blindLaunchOpen, setBlindLaunchOpen] = useState(false);
   const [blindLaunchLoading, setBlindLaunchLoading] = useState(false);
   const [blindRevealOpen, setBlindRevealOpen] = useState(false);
@@ -175,12 +180,15 @@ export default function App() {
     start?: string;
     end?: string;
     maxSteps: number;
+    tags?: string[];
   }>({ mode: 'daily', pool: 'all', maxSteps: 20 });
 
   // Bar Replay & Blind Test sessions
   const [replay, setReplay] = useState<ReplaySession | null>(null);
   const [blind, setBlind] = useState<BlindSession | null>(null);
   const [blindConfidence, setBlindConfidence] = useState<number>(3);
+  const [blindPhase, setBlindPhase] = useState<SentimentPhase | undefined>(undefined);
+  const [blindRole, setBlindRole] = useState<StockRole | undefined>(undefined);
   const steppingRef = useRef(false);
   const replaySwitchSeqRef = useRef(0);
 
@@ -229,7 +237,7 @@ export default function App() {
       const [m, wl, jl, js] = await Promise.all([
         backend.getMeta(),
         backend.watchlistGet().catch(() => [] as WatchlistItem[]),
-        backend.journalList(200).catch(() => [] as JournalEntry[]),
+        backend.journalList(5000).catch(() => [] as JournalEntry[]),
         backend.journalStats().catch(() => null),
       ]);
       setMeta(m);
@@ -254,7 +262,7 @@ export default function App() {
   const refreshJournal = useCallback(async () => {
     setJournalLoading(true);
     try {
-      const [jl, js] = await Promise.all([backend.journalList(200), backend.journalStats()]);
+      const [jl, js] = await Promise.all([backend.journalList(5000), backend.journalStats()]);
       setJournalEntries(jl);
       setJournalStats(js);
     } catch {
@@ -765,7 +773,13 @@ export default function App() {
   }, [replay, activePane.adjust, activePane.id, pushToast]);
 
   const handleReplayTrade = useCallback(
-    async (action: 'buy' | 'sell', shares: number, note: string, confidence: number) => {
+    async (
+      action: 'buy' | 'sell',
+      shares: number,
+      note: string,
+      confidence: number,
+      extra?: JournalTagExtra
+    ) => {
       if (!replay || replay.phase !== 'active') return;
       const summary = getAccountSummary(replay.account, replay.lastClose, replay.cursorDate);
       if (action === 'sell' && summary.sellableShares === 0) {
@@ -804,6 +818,8 @@ export default function App() {
           action,
           confidence,
           note: note || `回放模拟${action === 'buy' ? '买入' : '卖出'} ${shares} 股`,
+          sentimentPhase: extra?.sentimentPhase,
+          role: extra?.role,
         });
         void refreshJournal();
         pushToast(
@@ -835,9 +851,12 @@ export default function App() {
       start?: string;
       end?: string;
       maxSteps: number;
+      tags?: string[];
     }) => {
       setBlindLaunchLoading(true);
       setLastBlindOpts(opts);
+      setBlindPhase(undefined);
+      setBlindRole(undefined);
       try {
         const quiz = await backend.randomQuiz({
           mode: opts.mode,
@@ -907,6 +926,7 @@ export default function App() {
           quizId: quiz.quizId,
           mode: opts.mode,
           pool: opts.pool,
+          tags: opts.tags,
           code: quiz.code,
           name: resp.name || quiz.code,
           anchorDate: quiz.date,
@@ -1034,13 +1054,21 @@ export default function App() {
   }, [blind, activePane.id, revealBlind, pushToast]);
 
   const handleBlindJudge = useCallback(
-    async (action: JournalAction | 'skip', confidence: number, note: string) => {
+    async (
+      action: JournalAction | 'skip',
+      confidence: number,
+      note: string,
+      extra?: JournalTagExtra
+    ) => {
       if (!blind || blind.revealed || steppingRef.current) return;
 
       if (action === 'skip') {
         await stepBlindForward();
         return;
       }
+
+      const sentimentPhase = extra?.sentimentPhase;
+      const role = extra?.role;
 
       let journalId: number | undefined;
       try {
@@ -1054,6 +1082,10 @@ export default function App() {
           action,
           confidence,
           note,
+          pool: blind.pool,
+          tags: blind.tags,
+          sentimentPhase,
+          role,
         });
         journalId = res.id;
       } catch (err) {
@@ -1101,6 +1133,8 @@ export default function App() {
                 action,
                 confidence,
                 note,
+                sentimentPhase,
+                role,
                 nextOpenRet: out?.nextOpenRet ?? null,
                 nextCloseRet: out?.nextCloseRet ?? null,
                 correct: out?.correct ?? null,
@@ -1126,6 +1160,8 @@ export default function App() {
                 action,
                 confidence,
                 note,
+                sentimentPhase,
+                role,
                 nextOpenRet: null,
                 nextCloseRet: null,
                 correct: null,
@@ -1154,10 +1190,17 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [blind?.playing, blind?.revealed, blind?.speed, stepBlindForward]);
 
-  // ========== Open Intraday Replay from Sentiment / Ladder ==========
+  // ========== Open Intraday / Daily Replay from Sentiment / Ladder / Training ==========
   const handleOpenMinuteReplay = useCallback(
     (code: string, name: string, date: string) => {
       void startReplayAt(code, name, 'time', date, '09:30');
+    },
+    [startReplayAt]
+  );
+
+  const handleStartLeaderReplay = useCallback(
+    (code: string, name: string, startDate: string) => {
+      void startReplayAt(code, name, '1d', startDate);
     },
     [startReplayAt]
   );
@@ -1286,22 +1329,22 @@ export default function App() {
         }
         if (k === 'b') {
           e.preventDefault();
-          void handleBlindJudge('buy', blindConfidence, '');
+          void handleBlindJudge('buy', blindConfidence, '', { sentimentPhase: blindPhase, role: blindRole });
           return;
         }
         if (k === 'f') {
           e.preventDefault();
-          void handleBlindJudge('flat', blindConfidence, '');
+          void handleBlindJudge('flat', blindConfidence, '', { sentimentPhase: blindPhase, role: blindRole });
           return;
         }
         if (blind.mode === 'daily' && k === 'h') {
           e.preventDefault();
-          void handleBlindJudge('hold', blindConfidence, '');
+          void handleBlindJudge('hold', blindConfidence, '', { sentimentPhase: blindPhase, role: blindRole });
           return;
         }
         if (blind.mode === 'daily' && k === 's') {
           e.preventDefault();
-          void handleBlindJudge('sell', blindConfidence, '');
+          void handleBlindJudge('sell', blindConfidence, '', { sentimentPhase: blindPhase, role: blindRole });
           return;
         }
       }
@@ -1341,6 +1384,8 @@ export default function App() {
     stepBlindForward,
     handleBlindJudge,
     blindConfidence,
+    blindPhase,
+    blindRole,
   ]);
 
   // ========== Render Booting / First-Run Wizard ==========
@@ -1549,14 +1594,18 @@ export default function App() {
                 setReplay(null);
                 bumpPaneReload(activePane.id);
               }}
-              onReplayTrade={(action, shares, note, conf) =>
-                void handleReplayTrade(action, shares, note, conf)
+              onReplayTrade={(action, shares, note, conf, extra) =>
+                void handleReplayTrade(action, shares, note, conf, extra)
               }
               onReplayChangeLotSize={(lotSize) =>
                 setReplay((r) => (r ? { ...r, account: { ...r.account, lotSize } } : null))
               }
               blindConfidence={blindConfidence}
               onChangeBlindConfidence={setBlindConfidence}
+              blindPhase={blindPhase}
+              onChangeBlindPhase={setBlindPhase}
+              blindRole={blindRole}
+              onChangeBlindRole={setBlindRole}
               onBlindTogglePlay={() =>
                 setBlind((b) => (b ? { ...b, playing: !b.playing } : null))
               }
@@ -1565,7 +1614,9 @@ export default function App() {
                 void stepBlindForward();
               }}
               onBlindSpeed={(speed) => setBlind((b) => (b ? { ...b, speed } : null))}
-              onBlindJudge={(action, conf, note) => void handleBlindJudge(action, conf, note)}
+              onBlindJudge={(action, conf, note, extra) =>
+                void handleBlindJudge(action, conf, note, extra)
+              }
               onBlindReveal={() => void revealBlind()}
               onBlindRestart={() => void startBlindTest(lastBlindOpts)}
               onBlindExit={() => {
@@ -1601,7 +1652,10 @@ export default function App() {
                 onJumpSymbol={(code, name) => handleSwitchSymbol(code, name)}
                 onStartBlindTest={() => setBlindLaunchOpen(true)}
                 canAddManualJournal={!isBlindHidden && Boolean(activePane.code && cursorDate)}
-                onOpenManualJournal={() => setManualJournalOpen(true)}
+                onOpenManualJournal={() => {
+                  setManualJournalInitialRole(undefined);
+                  setManualJournalOpen(true);
+                }}
                 onCollapse={() => setBottomOpen(false)}
                 onStartResize={handleStartBottomResize}
               />
@@ -1640,8 +1694,33 @@ export default function App() {
         <SentimentPage
           meta={meta}
           theme={settings.theme}
+          focusDate={sentimentFocusDate}
+          onFocusDateHandled={() => setSentimentFocusDate(null)}
           onOpenMinuteReplay={handleOpenMinuteReplay}
           onOpenStockChart={(code, name) => handleSwitchSymbol(code, name)}
+        />
+      )}
+
+      {/* ========== VIEW 2.5: TRAINING PLAN PAGE ========== */}
+      {view === 'training' && (
+        <TrainingPage
+          meta={meta}
+          theme={settings.theme}
+          cursorDate={cursorDate}
+          isReplayActive={replay?.phase === 'active'}
+          journalEntries={journalEntries}
+          onStartTrainingBlind={(opts) => void startBlindTest(opts)}
+          onStartLeaderReplay={handleStartLeaderReplay}
+          onOpenSentimentDate={(date) => {
+            if (date) setSentimentFocusDate(date);
+            setView('sentiment');
+          }}
+          onOpenManualJournalWithRole={(role) => {
+            setManualJournalInitialRole(role);
+            setManualJournalOpen(true);
+          }}
+          onSelectJournalEntry={setSelectedJournalEntry}
+          onToast={pushToast}
         />
       )}
 
@@ -1747,13 +1826,17 @@ export default function App() {
         date={cursorDate}
         stepTime={replay?.phase === 'active' ? replay.cursorTime : undefined}
         isReplay={replay?.phase === 'active'}
+        initialRole={manualJournalInitialRole}
         onSaved={() => {
           void refreshJournal();
           setBottomTab('journal');
           pushToast('已记录判断并写入日志', 'success');
         }}
         onError={(msg) => pushToast(msg, 'error')}
-        onClose={() => setManualJournalOpen(false)}
+        onClose={() => {
+          setManualJournalOpen(false);
+          setManualJournalInitialRole(undefined);
+        }}
       />
 
       <JournalDetailModal

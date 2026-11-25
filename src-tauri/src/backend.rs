@@ -1,6 +1,9 @@
-use crate::engine::{Engine, Result, checked_limit, data_error, valid_code};
+use crate::engine::{
+    Engine, Result, checked_limit, data_error, valid_code, valid_phase, valid_pool,
+};
 use crate::local::LocalDb;
 use crate::model::*;
+use crate::time::day;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -123,15 +126,63 @@ impl Backend {
         self.engine()?.outcome(&stored.entry)
     }
 
-    pub fn journal_stats(&mut self) -> Result<Stats> {
-        let entries = self.local.entries(None)?;
-        let mut stats = Stats::default();
+    pub fn journal_stats(
+        &mut self,
+        mode: Option<&str>,
+        pool: Option<&str>,
+        since: Option<&str>,
+    ) -> Result<Stats> {
+        if mode.is_some_and(|mode| !matches!(mode, "daily" | "minute" | "free")) {
+            return Err("日志模式应为 daily、minute 或 free".into());
+        }
+        if let Some(pool) = pool {
+            valid_pool(pool)?;
+        }
+        if let Some(since) = since {
+            day(since)?;
+        }
+        let entries: Vec<_> = self
+            .local
+            .entries(None)?
+            .into_iter()
+            .filter(|(_, created, stored)| {
+                mode.is_none_or(|mode| stored.entry.mode == mode)
+                    && pool.is_none_or(|pool| stored.entry.pool.as_deref() == Some(pool))
+                    && since.is_none_or(|since| created.as_str() >= since)
+            })
+            .collect();
+        let mut stats = Stats {
+            by_confidence: (1..=5)
+                .map(|confidence| (confidence.to_string(), Counts::default()))
+                .collect(),
+            ..Stats::default()
+        };
         if entries.is_empty() {
             return Ok(stats);
         }
         let engine = self.engine()?;
-        for (_, _, stored) in entries {
+        for (_, created, stored) in entries {
             let outcome = engine.outcome(&stored.entry)?;
+            stats
+                .by_confidence
+                .entry(stored.entry.confidence.to_string())
+                .or_default()
+                .add(&outcome);
+            if let Some(pool) = stored.entry.pool {
+                stats.by_pool.entry(pool).or_default().add(&outcome);
+            }
+            if let Some(phase) = stored.entry.sentiment_phase {
+                stats.by_phase.entry(phase).or_default().add(&outcome);
+            }
+            if let Some(role) = stored.entry.role {
+                stats.by_role.entry(role).or_default().add(&outcome);
+            }
+            let month = created.get(..7).ok_or("日志创建时间无效")?;
+            stats
+                .by_month
+                .entry(month.into())
+                .or_default()
+                .add(&outcome);
             let broken = stored
                 .sentiment_snapshot
                 .as_ref()
@@ -164,6 +215,39 @@ impl Backend {
 
     pub fn journal_delete(&self, id: i64) -> Result<Value> {
         Ok(json!({ "ok":self.local.delete_entry(id)? }))
+    }
+
+    pub fn training_get(&self) -> Result<Value> {
+        Ok(self.local.value("training")?.unwrap_or_else(|| json!({})))
+    }
+
+    pub fn training_set(&self, data: Value) -> Result<Value> {
+        self.local.set_value("training", &data)?;
+        Ok(data)
+    }
+
+    pub fn phase_checkin(&self, date: &str, phase: &str, note: &str) -> Result<Value> {
+        day(date)?;
+        valid_phase(phase)?;
+        self.local.phase_checkin(date, phase, note)?;
+        Ok(json!({ "ok": true }))
+    }
+
+    pub fn phase_checkins(
+        &self,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<Vec<PhaseCheckin>> {
+        if let Some(start) = start {
+            day(start)?;
+        }
+        if let Some(end) = end {
+            day(end)?;
+        }
+        if start.zip(end).is_some_and(|(start, end)| start > end) {
+            return Err("开始日期不能晚于结束日期".into());
+        }
+        self.local.phase_checkins(start, end)
     }
 
     pub fn watchlist_get(&mut self) -> Result<Vec<WatchEntry>> {

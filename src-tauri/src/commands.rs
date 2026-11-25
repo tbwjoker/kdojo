@@ -89,6 +89,17 @@ pub async fn get_sentiment(
 }
 
 #[tauri::command]
+pub async fn get_sentiment_overview(
+    state: State<'_, AppState>,
+    bucket: String,
+) -> Result<Vec<SentimentOverview>> {
+    execute(state, move |backend| {
+        backend.engine()?.sentiment_overview(&bucket)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn get_ladder(state: State<'_, AppState>, date: String) -> Result<Vec<LadderEntry>> {
     execute(state, move |backend| backend.engine()?.ladder(&date)).await
 }
@@ -146,8 +157,51 @@ pub async fn journal_outcome(state: State<'_, AppState>, id: i64) -> Result<Outc
 }
 
 #[tauri::command]
-pub async fn journal_stats(state: State<'_, AppState>) -> Result<Stats> {
-    execute(state, |backend| backend.journal_stats()).await
+pub async fn journal_stats(
+    state: State<'_, AppState>,
+    mode: Option<String>,
+    pool: Option<String>,
+    since: Option<String>,
+) -> Result<Stats> {
+    execute(state, move |backend| {
+        backend.journal_stats(mode.as_deref(), pool.as_deref(), since.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn training_get(state: State<'_, AppState>) -> Result<Value> {
+    execute(state, |backend| backend.training_get()).await
+}
+
+#[tauri::command]
+pub async fn training_set(state: State<'_, AppState>, data: Value) -> Result<Value> {
+    execute(state, move |backend| backend.training_set(data)).await
+}
+
+#[tauri::command]
+pub async fn phase_checkin(
+    state: State<'_, AppState>,
+    date: String,
+    phase: String,
+    note: String,
+) -> Result<Value> {
+    execute(state, move |backend| {
+        backend.phase_checkin(&date, &phase, &note)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn phase_checkins(
+    state: State<'_, AppState>,
+    start: Option<String>,
+    end: Option<String>,
+) -> Result<Vec<PhaseCheckin>> {
+    execute(state, move |backend| {
+        backend.phase_checkins(start.as_deref(), end.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]

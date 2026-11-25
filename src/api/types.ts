@@ -9,6 +9,9 @@ export type QuizMode = 'daily' | 'minute';
 export type QuizPool = 'all' | 'limitup' | 'broken' | 'first_board' | 'board2plus';
 export type JournalMode = 'daily' | 'minute' | 'free';
 export type JournalAction = 'buy' | 'sell' | 'hold' | 'flat';
+export type SentimentPhase = 'ice' | 'repair' | 'climax' | 'ebb';
+export type StockRole = 'leader' | 'follower' | 'laggard' | 'unknown';
+export type OverviewBucket = 'week' | 'month';
 
 export interface Settings {
   dataDir: string | null;
@@ -126,6 +129,10 @@ export interface JournalEntryInput {
   action: JournalAction;
   confidence: number; // 1..5
   note: string;
+  pool?: QuizPool;
+  tags?: string[];
+  sentimentPhase?: SentimentPhase;
+  role?: StockRole;
 }
 
 export interface JournalOutcome {
@@ -152,7 +159,13 @@ export interface StatBucket {
   count: number;
   evaluated: number;
   correct: number;
-  accuracy: number; // 0..1
+  accuracy: number | null; // 0..1 (null when evaluated === 0)
+}
+
+export interface JournalStatsParams {
+  mode?: JournalMode;
+  pool?: QuizPool;
+  since?: string;
 }
 
 export interface JournalStats {
@@ -160,6 +173,58 @@ export interface JournalStats {
   byMode: Record<string, StatBucket>;
   byAction: Record<string, StatBucket>;
   bySentiment: Record<string, StatBucket>;
+  byConfidence?: Record<string, StatBucket>;
+  byPool?: Record<string, StatBucket>;
+  byPhase?: Record<string, StatBucket>;
+  byRole?: Record<string, StatBucket>;
+  byMonth?: Record<string, StatBucket>;
+}
+
+export interface PhaseCheckin {
+  date: string;
+  phase: SentimentPhase;
+  note: string;
+  createdAt: string;
+}
+
+export interface SentimentOverviewBucket {
+  start: string;
+  end: string;
+  nLimitUpAvg: number;
+  nLimitDownAvg: number;
+  brokenRateAvg: number | null;
+  maxBoardMax: number;
+  ydayLimitupRetAvg: number | null;
+}
+
+export interface Stage2Checklist {
+  replayLeader1?: boolean;
+  replayLeader2?: boolean;
+  replayLeader3?: boolean;
+  markLeader5Days?: boolean;
+  replayedCodes?: string[];
+}
+
+export interface Stage4Discipline {
+  positionLimit?: boolean;
+  stopLossRule?: boolean;
+  onlyAdvantageSetup?: boolean;
+  simMonthDone?: boolean;
+  simStartDate?: string;
+}
+
+export interface TrainingData {
+  activeStage?: 1 | 2 | 3 | 4;
+  stage2?: Stage2Checklist;
+  stage4?: Stage4Discipline;
+  [key: string]: unknown;
+}
+
+export interface MarketEvent {
+  date: string;
+  title: string;
+  tag: 'crash' | 'rally' | 'rebound' | 'pivot';
+  summary: string;
 }
 
 export interface WatchlistItem {

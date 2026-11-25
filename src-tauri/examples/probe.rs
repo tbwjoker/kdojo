@@ -46,6 +46,10 @@ fn main() -> Result<(), String> {
                     .sentiment(string("start")?, string("end")?)?,
             )
             .map_err(|error| error.to_string())?,
+            "get_sentiment_overview" => {
+                serde_json::to_value(backend.engine()?.sentiment_overview(string("bucket")?)?)
+                    .map_err(|error| error.to_string())?
+            }
             "get_ladder" => serde_json::to_value(backend.engine()?.ladder(string("date")?)?)
                 .map_err(|error| error.to_string())?,
             "journal_add" => backend.journal_add(
@@ -56,9 +60,12 @@ fn main() -> Result<(), String> {
                 backend.journal_outcome(request["id"].as_i64().ok_or("缺少 id")?)?,
             )
             .map_err(|error| error.to_string())?,
-            "journal_stats" => {
-                serde_json::to_value(backend.journal_stats()?).map_err(|error| error.to_string())?
-            }
+            "journal_stats" => serde_json::to_value(backend.journal_stats(
+                request.get("mode").and_then(Value::as_str),
+                request.get("pool").and_then(Value::as_str),
+                request.get("since").and_then(Value::as_str),
+            )?)
+            .map_err(|error| error.to_string())?,
             _ => return Err("不支持的探测命令".into()),
         };
         responses.push(response);

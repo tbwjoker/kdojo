@@ -1,5 +1,5 @@
 use crate::engine::{Result, data_error};
-use crate::model::{Settings, StoredEntry};
+use crate::model::{PhaseCheckin, Settings, StoredEntry};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::path::Path;
@@ -16,7 +16,8 @@ impl LocalDb {
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS drawings (code TEXT PRIMARY KEY, data TEXT NOT NULL);
-            PRAGMA user_version=1;").map_err(data_error)?;
+            CREATE TABLE IF NOT EXISTS phase_checkins (date TEXT PRIMARY KEY, phase TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
+            PRAGMA user_version=2;").map_err(data_error)?;
         Ok(Self { connection })
     }
 
@@ -99,6 +100,37 @@ impl LocalDb {
             .execute("DELETE FROM journal WHERE id=?", [id])
             .map_err(data_error)?
             > 0)
+    }
+
+    pub fn phase_checkin(&self, date: &str, phase: &str, note: &str) -> Result<()> {
+        let created = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.connection.execute(
+            "INSERT INTO phase_checkins(date,phase,note,created_at) VALUES (?,?,?,?) ON CONFLICT(date) DO UPDATE SET phase=excluded.phase,note=excluded.note,created_at=excluded.created_at",
+            params![date, phase, note, created],
+        ).map_err(data_error)?;
+        Ok(())
+    }
+
+    pub fn phase_checkins(
+        &self,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<Vec<PhaseCheckin>> {
+        let mut statement = self.connection.prepare(
+            "SELECT date,phase,note,created_at FROM phase_checkins WHERE (?1 IS NULL OR date>=?1) AND (?2 IS NULL OR date<=?2) ORDER BY date",
+        ).map_err(data_error)?;
+        let rows = statement
+            .query_map(params![start, end], |row| {
+                Ok(PhaseCheckin {
+                    date: row.get(0)?,
+                    phase: row.get(1)?,
+                    note: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .map_err(data_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(data_error)
     }
 
     pub fn drawings(&self, code: &str) -> Result<Value> {

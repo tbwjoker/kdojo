@@ -5,9 +5,11 @@ import type {
   JournalAction,
   QuizMode,
   QuizPool,
+  SentimentPhase,
+  StockRole,
 } from '../api/types';
 
-export type AppView = 'chart' | 'sentiment' | 'stats' | 'guide';
+export type AppView = 'chart' | 'sentiment' | 'training' | 'stats' | 'guide';
 export type LayoutMode = '1' | '2' | '4';
 export type RightTab = 'watchlist' | 'info' | 'sentiment' | 'ladder';
 export type BottomTab = 'journal' | 'stats';
@@ -105,6 +107,8 @@ export interface BlindStepRecord {
   action: JournalAction | 'skip';
   confidence: number;
   note: string;
+  sentimentPhase?: SentimentPhase;
+  role?: StockRole;
   nextOpenRet: number | null;
   nextCloseRet: number | null;
   correct: boolean | null;
@@ -115,6 +119,7 @@ export interface BlindSession {
   quizId: string;
   mode: QuizMode;
   pool: QuizPool;
+  tags?: string[];
   code: string;
   name: string;
   anchorDate: string;

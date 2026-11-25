@@ -5,11 +5,16 @@ import type { JournalEntry, JournalOutcome } from '../api/types';
 import {
   ACTION_LABELS,
   MODE_LABELS,
+  PHASE_LABELS,
+  POOL_LABELS,
+  ROLE_LABELS,
   actionBadgeClass,
   formatPct,
   formatPrice,
   formatRatePct,
   pctColorClass,
+  phaseBadgeClass,
+  roleBadgeClass,
 } from '../utils/format';
 import { TopProgressBar } from './UiPrimitives';
 
@@ -124,9 +129,44 @@ export function JournalDetailModal({
             </div>
           </div>
 
+          {(entry.sentimentPhase || entry.role || entry.pool || (entry.tags && entry.tags.length > 0)) && (
+            <div class="kv-card">
+              <div class="kv-label">训练标签与分类</div>
+              <div style={{ marginTop: '6px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {entry.sentimentPhase && (
+                  <span class={`badge ${phaseBadgeClass(entry.sentimentPhase)}`}>
+                    情绪：{PHASE_LABELS[entry.sentimentPhase] ?? entry.sentimentPhase}
+                  </span>
+                )}
+                {entry.role && (
+                  <span class={`badge ${roleBadgeClass(entry.role)}`}>
+                    地位：{ROLE_LABELS[entry.role] ?? entry.role}
+                  </span>
+                )}
+                {entry.pool && (
+                  <span class="badge badge-muted">
+                    出题池：{POOL_LABELS[entry.pool] ?? entry.pool}
+                  </span>
+                )}
+                {entry.tags?.map((t) => (
+                  <span key={t} class="badge badge-muted mono">
+                    #{t}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div class="kv-card">
             <div class="kv-label">判断备注</div>
-            <div style={{ marginTop: '4px', color: 'var(--text-primary)', lineHeight: 1.5 }}>
+            <div
+              style={{
+                marginTop: '4px',
+                color: 'var(--text-primary)',
+                lineHeight: 1.55,
+                whiteSpace: 'pre-wrap',
+              }}
+            >
               {entry.note || '（无备注）'}
             </div>
           </div>

@@ -296,7 +296,7 @@ fn stats_use_all_four_sentiment_buckets_including_unknown() {
             .journal_add(input(mode, action, None, "600519.SH", date))
             .unwrap();
     }
-    let stats = backend.journal_stats().unwrap();
+    let stats = backend.journal_stats(None, None, None).unwrap();
     assert_eq!(stats.by_sentiment.len(), 4);
     assert_eq!(stats.by_sentiment["未知"].count, 1);
     assert_eq!(stats.by_sentiment["炸板率≥40%"].count, 1);
@@ -683,7 +683,7 @@ fn journal_snapshots_stats_denominators_and_sqlite_persistence() {
             .broken_rate,
         Some(0.3)
     );
-    let stats = backend.journal_stats().unwrap();
+    let stats = backend.journal_stats(None, None, None).unwrap();
     assert_eq!(
         (
             stats.total.count,
@@ -709,7 +709,14 @@ fn journal_snapshots_stats_denominators_and_sqlite_persistence() {
     assert_eq!(reopened.get_settings().unwrap().theme, "light");
     assert_eq!(reopened.drawings_get("600519.SH").unwrap(), drawing);
     assert_eq!(reopened.watchlist_get().unwrap().len(), 1);
-    assert_eq!(reopened.journal_stats().unwrap().total.count, 4);
+    assert_eq!(
+        reopened
+            .journal_stats(None, None, None)
+            .unwrap()
+            .total
+            .count,
+        4
+    );
     assert_eq!(
         reopened.journal_delete(journal[0].id).unwrap(),
         json!({"ok":true})
@@ -720,6 +727,422 @@ fn journal_snapshots_stats_denominators_and_sqlite_persistence() {
     );
     assert!(!fixture.directory.path().join("kdojo.sqlite").exists());
     assert!(!fixture.directory.path().join("journal.sqlite").exists());
+}
+
+#[test]
+fn old_journal_payloads_migrate_and_new_training_fields_round_trip() {
+    let fixture = Fixture::new();
+    let app = tempfile::tempdir().unwrap();
+    let database = rusqlite::Connection::open(app.path().join("kdojo.sqlite")).unwrap();
+    database.execute_batch("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE drawings (code TEXT PRIMARY KEY, data TEXT NOT NULL);
+        PRAGMA user_version=1;").unwrap();
+    let legacy = json!({"mode":"daily","code":"600519.SH","date":"2024-01-02",
+        "stepDate":"2024-01-02","action":"buy","confidence":4,"sentimentSnapshot":null});
+    database
+        .execute(
+            "INSERT INTO journal(created_at,payload) VALUES (?,?)",
+            rusqlite::params!["2024-01-02T00:00:00.000Z", legacy.to_string()],
+        )
+        .unwrap();
+    drop(database);
+    let mut backend = fixture.backend(app.path());
+    let legacy_rows = backend.journal_list(None).unwrap();
+    let old = &legacy_rows[0].stored.entry;
+    assert!(old.pool.is_none());
+    assert!(old.tags.is_none());
+    assert!(old.sentiment_phase.is_none());
+    assert!(old.role.is_none());
+    assert!(legacy_rows[0].outcome.available);
+    let mut extended = legacy;
+    extended["pool"] = json!("limitup");
+    extended["tags"] = json!(["stage3", "自定义标签", "stage3"]);
+    extended["sentimentPhase"] = json!("repair");
+    extended["role"] = json!("leader");
+    backend
+        .journal_add(serde_json::from_value(extended.clone()).unwrap())
+        .unwrap();
+    backend
+        .phase_checkin("2024-01-02", "ice", "迁移后可打卡")
+        .unwrap();
+    drop(backend);
+    let mut reopened = Backend::open(app.path()).unwrap();
+    let rows = serde_json::to_value(reopened.journal_list(None).unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    for field in ["pool", "tags", "sentimentPhase", "role"] {
+        assert_eq!(rows[0][field], extended[field]);
+        assert!(rows[1].get(field).is_none());
+    }
+    assert_eq!(reopened.phase_checkins(None, None).unwrap().len(), 1);
+    assert_eq!(
+        reopened
+            .journal_stats(None, None, None)
+            .unwrap()
+            .total
+            .count,
+        2
+    );
+    for field in ["pool", "sentimentPhase", "role"] {
+        let mut invalid = extended.clone();
+        invalid[field] = json!("invalid");
+        assert!(
+            reopened
+                .journal_add(serde_json::from_value(invalid).unwrap())
+                .is_err()
+        );
+    }
+    for field in ["pool", "tags", "sentimentPhase", "role"] {
+        extended[field] = Value::Null;
+    }
+    reopened
+        .journal_add(serde_json::from_value(extended).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn training_stats_group_correct_and_unavailable_outcomes_and_filter_created_dates() {
+    let fixture = Fixture::new();
+    let app = tempfile::tempdir().unwrap();
+    let mut backend = fixture.backend(app.path());
+    let database = rusqlite::Connection::open(app.path().join("kdojo.sqlite")).unwrap();
+    for (mode, action, confidence, pool, phase, role, date, time, created) in [
+        (
+            "daily",
+            "buy",
+            5,
+            Some("limitup"),
+            Some("repair"),
+            "leader",
+            "2024-01-02",
+            None,
+            "2025-01-31T23:59:59.999Z",
+        ),
+        (
+            "daily",
+            "flat",
+            1,
+            Some("limitup"),
+            Some("ebb"),
+            "follower",
+            "2024-01-02",
+            None,
+            "2025-02-01T00:00:00.000Z",
+        ),
+        (
+            "minute",
+            "buy",
+            2,
+            Some("broken"),
+            Some("ice"),
+            "laggard",
+            "2024-01-02",
+            Some("15:00"),
+            "2025-02-15T12:00:00.000Z",
+        ),
+        (
+            "free",
+            "flat",
+            3,
+            None,
+            None,
+            "unknown",
+            "2024-01-03",
+            None,
+            "2025-02-28T12:00:00.000Z",
+        ),
+        (
+            "daily",
+            "hold",
+            4,
+            Some("board2plus"),
+            Some("climax"),
+            "leader",
+            "2024-03-08",
+            None,
+            "2025-03-01T12:00:00.000Z",
+        ),
+        (
+            "daily",
+            "buy",
+            4,
+            Some("first_board"),
+            Some("ice"),
+            "follower",
+            "2024-01-02",
+            None,
+            "2025-03-02T12:00:00.000Z",
+        ),
+    ] {
+        let mut entry = input(mode, action, time, "600519.SH", date);
+        entry.confidence = confidence;
+        entry.pool = pool.map(str::to_owned);
+        entry.sentiment_phase = phase.map(str::to_owned);
+        entry.role = Some(role.into());
+        let id = backend.journal_add(entry).unwrap()["id"].as_i64().unwrap();
+        database
+            .execute(
+                "UPDATE journal SET created_at=? WHERE id=?",
+                rusqlite::params![created, id],
+            )
+            .unwrap();
+    }
+    let stats = serde_json::to_value(backend.journal_stats(None, None, None).unwrap()).unwrap();
+    assert_eq!(
+        stats["total"],
+        json!({"count":6,"evaluated":4,"correct":3,"accuracy":0.75})
+    );
+    assert_eq!(stats["byConfidence"].as_object().unwrap().len(), 5);
+    assert_eq!(
+        stats["byConfidence"]["4"],
+        json!({"count":2,"evaluated":1,"correct":1,"accuracy":1.0})
+    );
+    assert_eq!(
+        stats["byPool"]["limitup"],
+        json!({"count":2,"evaluated":2,"correct":1,"accuracy":0.5})
+    );
+    assert_eq!(
+        stats["byPool"]["broken"],
+        json!({"count":1,"evaluated":0,"correct":0,"accuracy":null})
+    );
+    assert_eq!(stats["byPool"].as_object().unwrap().len(), 4);
+    assert_eq!(
+        stats["byPhase"]["ice"],
+        json!({"count":2,"evaluated":1,"correct":1,"accuracy":1.0})
+    );
+    assert_eq!(stats["byPhase"]["repair"]["correct"], 1);
+    assert_eq!(stats["byPhase"]["ebb"]["accuracy"], 0.0);
+    assert_eq!(stats["byPhase"]["climax"]["accuracy"], Value::Null);
+    assert_eq!(stats["byPhase"].as_object().unwrap().len(), 4);
+    assert_eq!(stats["byRole"]["leader"]["accuracy"], 1.0);
+    assert_eq!(stats["byRole"]["follower"]["accuracy"], 0.5);
+    assert_eq!(stats["byRole"]["laggard"]["accuracy"], Value::Null);
+    assert_eq!(stats["byRole"]["unknown"]["correct"], 1);
+    assert_eq!(stats["byMonth"]["2025-01"]["count"], 1);
+    assert_eq!(
+        stats["byMonth"]["2025-02"],
+        json!({"count":3,"evaluated":2,"correct":1,"accuracy":0.5})
+    );
+    assert_eq!(stats["byMonth"]["2025-03"]["count"], 2);
+    assert_eq!(stats["byMonth"].as_object().unwrap().len(), 3);
+    let filtered = serde_json::to_value(
+        backend
+            .journal_stats(Some("daily"), Some("limitup"), Some("2025-02-01"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        filtered["total"],
+        json!({"count":1,"evaluated":1,"correct":0,"accuracy":0.0})
+    );
+    for group in [
+        "byMode",
+        "byAction",
+        "bySentiment",
+        "byPool",
+        "byPhase",
+        "byRole",
+        "byMonth",
+    ] {
+        assert_eq!(filtered[group].as_object().unwrap().len(), 1);
+        assert_eq!(
+            filtered[group]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap(),
+            &filtered["total"]
+        );
+    }
+    assert_eq!(
+        filtered["byConfidence"]["5"],
+        json!({"count":0,"evaluated":0,"correct":0,"accuracy":null})
+    );
+    assert_eq!(
+        backend
+            .journal_stats(None, None, Some("2025-02-01"))
+            .unwrap()
+            .total
+            .count,
+        5
+    );
+    assert_eq!(
+        backend
+            .journal_stats(Some("minute"), None, None)
+            .unwrap()
+            .total
+            .evaluated,
+        0
+    );
+    assert_eq!(
+        backend
+            .journal_stats(None, Some("limitup"), None)
+            .unwrap()
+            .total
+            .count,
+        2
+    );
+    assert_eq!(
+        backend
+            .journal_stats(None, Some("all"), None)
+            .unwrap()
+            .total
+            .count,
+        0
+    );
+    assert_eq!(
+        backend
+            .journal_stats(None, None, Some("2025-04-01"))
+            .unwrap()
+            .total
+            .count,
+        0
+    );
+    assert!(backend.journal_stats(Some("invalid"), None, None).is_err());
+    assert!(backend.journal_stats(None, Some("invalid"), None).is_err());
+    assert!(
+        backend
+            .journal_stats(None, None, Some("2025-02-30"))
+            .is_err()
+    );
+}
+
+#[test]
+fn training_progress_accepts_arbitrary_json_and_persists_without_a_store() {
+    let app = tempfile::tempdir().unwrap();
+    let mut backend = Backend::open(app.path()).unwrap();
+    assert_eq!(backend.training_get().unwrap(), json!({}));
+    let stats = backend.journal_stats(None, None, None).unwrap();
+    assert_eq!(stats.total.count, 0);
+    assert_eq!(stats.by_confidence.len(), 5);
+    for data in [
+        json!({"stage2":{"tasks":[true,false]},"custom":null}),
+        json!([1, "自由字段"]),
+        json!(true),
+        json!(42),
+        json!("训练"),
+        Value::Null,
+    ] {
+        assert_eq!(backend.training_set(data.clone()).unwrap(), data);
+        drop(backend);
+        backend = Backend::open(app.path()).unwrap();
+        assert_eq!(backend.training_get().unwrap(), data);
+    }
+}
+
+#[test]
+fn phase_checkins_overwrite_persist_and_filter_inclusive_dates() {
+    let app = tempfile::tempdir().unwrap();
+    let backend = Backend::open(app.path()).unwrap();
+    assert!(backend.phase_checkins(None, None).unwrap().is_empty());
+    assert_eq!(
+        backend.phase_checkin("2024-01-03", "ice", "初判").unwrap(),
+        json!({"ok":true})
+    );
+    backend.phase_checkin("2024-01-02", "ebb", "退潮").unwrap();
+    backend
+        .phase_checkin("2024-01-04", "climax", "高潮")
+        .unwrap();
+    let database = rusqlite::Connection::open(app.path().join("kdojo.sqlite")).unwrap();
+    database.execute("UPDATE phase_checkins SET created_at='2000-01-01T00:00:00.000Z' WHERE date='2024-01-03'", []).unwrap();
+    backend
+        .phase_checkin("2024-01-03", "repair", "修复，保留原文\n第二行")
+        .unwrap();
+    assert!(
+        backend
+            .phase_checkin("2024-02-30", "ice", "无效日期")
+            .is_err()
+    );
+    assert!(
+        backend
+            .phase_checkin("2024-01-05", "invalid", "无效阶段")
+            .is_err()
+    );
+    drop(backend);
+    let reopened = Backend::open(app.path()).unwrap();
+    let checkins = reopened.phase_checkins(None, None).unwrap();
+    assert_eq!(
+        checkins
+            .iter()
+            .map(|row| row.date.as_str())
+            .collect::<Vec<_>>(),
+        ["2024-01-02", "2024-01-03", "2024-01-04"]
+    );
+    assert_eq!(checkins[1].phase, "repair");
+    assert_eq!(checkins[1].note, "修复，保留原文\n第二行");
+    assert_ne!(checkins[1].created_at, "2000-01-01T00:00:00.000Z");
+    assert!(chrono::DateTime::parse_from_rfc3339(&checkins[1].created_at).is_ok());
+    assert!(serde_json::to_value(&checkins[1]).unwrap()["createdAt"].is_string());
+    assert_eq!(
+        reopened
+            .phase_checkins(Some("2024-01-03"), Some("2024-01-03"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .phase_checkins(Some("2024-01-03"), None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        reopened
+            .phase_checkins(None, Some("2024-01-03"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        reopened
+            .phase_checkins(Some("2025-01-01"), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .phase_checkins(Some("2024-01-04"), Some("2024-01-02"))
+            .is_err()
+    );
+    assert!(reopened.phase_checkins(Some("invalid"), None).is_err());
+    assert!(reopened.phase_checkins(None, Some("2024-02-30")).is_err());
+}
+
+#[test]
+fn sentiment_overview_aggregates_iso_weeks_months_and_nullable_metrics() {
+    let fixture = Fixture::new();
+    rewrite(&fixture.directory.path().join("sentiment.parquet"),
+        "CREATE TABLE selected(date DATE, n_limit_up BIGINT, n_limit_down BIGINT, broken_rate DOUBLE, max_board INTEGER, yday_limitup_ret DOUBLE);
+        INSERT INTO selected VALUES ('2020-12-31',10,2,0.2,2,1.0),('2021-01-01',30,4,NULL,5,NULL),('2021-01-04',8,6,0.6,3,3.0),('2021-02-01',4,0,NULL,1,NULL),('2021-02-02',8,2,'NaN',4,'NaN');
+        CREATE TABLE template AS SELECT * FROM original LIMIT 1;
+        DELETE FROM original;
+        INSERT INTO original SELECT selected.date,template.n_stocks,template.n_up,template.n_down,selected.n_limit_up,selected.n_limit_down,template.n_broken,selected.broken_rate,selected.max_board,template.board_ladder,selected.yday_limitup_ret,template.yday_board_ret,template.total_amount FROM selected CROSS JOIN template;");
+    let engine = fixture.engine();
+    let weeks = serde_json::to_value(engine.sentiment_overview("week").unwrap()).unwrap();
+    assert_eq!(
+        weeks,
+        json!([
+            {"start":"2020-12-31","end":"2021-01-01","nLimitUpAvg":20.0,"nLimitDownAvg":3.0,"brokenRateAvg":0.2,"maxBoardMax":5,"ydayLimitupRetAvg":1.0},
+            {"start":"2021-01-04","end":"2021-01-04","nLimitUpAvg":8.0,"nLimitDownAvg":6.0,"brokenRateAvg":0.6,"maxBoardMax":3,"ydayLimitupRetAvg":3.0},
+            {"start":"2021-02-01","end":"2021-02-02","nLimitUpAvg":6.0,"nLimitDownAvg":1.0,"brokenRateAvg":null,"maxBoardMax":4,"ydayLimitupRetAvg":null}
+        ])
+    );
+    let months = serde_json::to_value(engine.sentiment_overview("month").unwrap()).unwrap();
+    assert_eq!(
+        months,
+        json!([
+            {"start":"2020-12-31","end":"2020-12-31","nLimitUpAvg":10.0,"nLimitDownAvg":2.0,"brokenRateAvg":0.2,"maxBoardMax":2,"ydayLimitupRetAvg":1.0},
+            {"start":"2021-01-01","end":"2021-01-04","nLimitUpAvg":19.0,"nLimitDownAvg":5.0,"brokenRateAvg":0.6,"maxBoardMax":5,"ydayLimitupRetAvg":3.0},
+            {"start":"2021-02-01","end":"2021-02-02","nLimitUpAvg":6.0,"nLimitDownAvg":1.0,"brokenRateAvg":null,"maxBoardMax":4,"ydayLimitupRetAvg":null}
+        ])
+    );
+    assert_eq!(
+        engine.sentiment("2020-12-31", "2021-02-02").unwrap().len(),
+        5
+    );
+    assert!(engine.sentiment_overview("day").is_err());
 }
 
 #[test]

@@ -10,18 +10,35 @@ import type {
   JournalEntryInput,
   JournalOutcome,
   JournalStats,
+  JournalStatsParams,
   LadderStock,
   MetaInfo,
+  OverviewBucket,
+  PhaseCheckin,
   QuizInfo,
   QuizMode,
   QuizPool,
   SavedDrawing,
   SentimentDay,
+  SentimentOverviewBucket,
+  SentimentPhase,
   Settings,
   SettingsPatch,
   SymbolItem,
+  TrainingData,
   WatchlistItem,
 } from './types';
+
+function compactArgs(obj?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!obj) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && v !== null && v !== '') {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export function isTauriEnv(): boolean {
   return (
@@ -98,6 +115,11 @@ export const backend = {
     return tauriInvoke<SentimentDay[]>('get_sentiment', { start, end });
   },
 
+  getSentimentOverview(bucket: OverviewBucket): Promise<SentimentOverviewBucket[]> {
+    if (!isTauriEnv()) return mockApi.getSentimentOverview(bucket);
+    return tauriInvoke<SentimentOverviewBucket[]>('get_sentiment_overview', { bucket });
+  },
+
   getLadder(date: string): Promise<LadderStock[]> {
     if (!isTauriEnv()) return mockApi.getLadder(date);
     return tauriInvoke<LadderStock[]>('get_ladder', { date });
@@ -133,9 +155,40 @@ export const backend = {
     return tauriInvoke<JournalOutcome>('journal_outcome', { id });
   },
 
-  journalStats(): Promise<JournalStats> {
-    if (!isTauriEnv()) return mockApi.journalStats();
-    return tauriInvoke<JournalStats>('journal_stats');
+  journalStats(params?: JournalStatsParams): Promise<JournalStats> {
+    if (!isTauriEnv()) return mockApi.journalStats(params);
+    return tauriInvoke<JournalStats>(
+      'journal_stats',
+      compactArgs(params as Record<string, unknown> | undefined)
+    );
+  },
+
+  async trainingGet(): Promise<TrainingData> {
+    if (!isTauriEnv()) return mockApi.trainingGet();
+    const res = await tauriInvoke<unknown>('training_get');
+    return res && typeof res === 'object' && !Array.isArray(res) ? (res as TrainingData) : {};
+  },
+
+  trainingSet(data: TrainingData): Promise<{ ok?: boolean }> {
+    if (!isTauriEnv()) return mockApi.trainingSet(data);
+    return tauriInvoke<{ ok?: boolean }>('training_set', { data });
+  },
+
+  phaseCheckin(params: {
+    date: string;
+    phase: SentimentPhase;
+    note: string;
+  }): Promise<{ ok: boolean }> {
+    if (!isTauriEnv()) return mockApi.phaseCheckin(params);
+    return tauriInvoke<{ ok: boolean }>('phase_checkin', params);
+  },
+
+  phaseCheckins(params?: { start?: string; end?: string }): Promise<PhaseCheckin[]> {
+    if (!isTauriEnv()) return mockApi.phaseCheckins(params);
+    return tauriInvoke<PhaseCheckin[]>(
+      'phase_checkins',
+      compactArgs(params as Record<string, unknown> | undefined)
+    );
   },
 
   journalDelete(id: number): Promise<{ ok: boolean }> {

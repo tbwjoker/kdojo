@@ -16,18 +16,26 @@ import type {
   JournalEntry,
   JournalMode,
   JournalStats,
+  QuizPool,
+  SentimentPhase,
   StatBucket,
+  StockRole,
 } from '../api/types';
 import { EmptyState, SkeletonRows, TopProgressBar } from '../components/UiPrimitives';
 import { tip } from '../components/Tooltip';
 import {
   ACTION_LABELS,
   MODE_LABELS,
+  PHASE_LABELS,
+  POOL_LABELS,
+  ROLE_LABELS,
   actionBadgeClass,
   formatPct,
   formatRatePct,
   formatSentimentTierLabel,
   pctColorClass,
+  phaseBadgeClass,
+  roleBadgeClass,
 } from '../utils/format';
 
 interface StatsPageProps {
@@ -60,7 +68,7 @@ function BreakdownCard({
         </div>
       ) : (
         items.map(([k, b]) => {
-          const pct = b.accuracy * 100;
+          const pct = (b.accuracy ?? 0) * 100;
           const cls = pct >= 58 ? 'good' : pct >= 45 ? 'mid' : 'low';
           return (
             <div key={k} class="bar-row">
@@ -111,7 +119,7 @@ export function StatsPage({
     return true;
   });
 
-  const totalAcc = stats ? stats.total.accuracy * 100 : 0;
+  const totalAcc = stats ? (stats.total.accuracy ?? 0) * 100 : 0;
   const dailyB = stats?.byMode?.daily;
   const minuteB = stats?.byMode?.minute;
   const freeB = stats?.byMode?.free;
@@ -164,7 +172,7 @@ export function StatsPage({
               <CandlestickChart size={14} strokeWidth={1.7} />
             </div>
             <div class={`val ${(dailyB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}`}>
-              {dailyB && dailyB.evaluated > 0 ? `${(dailyB.accuracy * 100).toFixed(1)}%` : '--'}
+              {dailyB && dailyB.evaluated > 0 ? `${((dailyB.accuracy ?? 0) * 100).toFixed(1)}%` : '--'}
             </div>
             <div class="sub num">
               {dailyB ? `${dailyB.correct} / ${dailyB.evaluated}（共 ${dailyB.count} 笔）` : '暂无记录'}
@@ -178,11 +186,11 @@ export function StatsPage({
             </div>
             <div class="val" style={{ fontSize: '19px' }}>
               <span class={(minuteB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}>
-                {minuteB && minuteB.evaluated > 0 ? `${(minuteB.accuracy * 100).toFixed(1)}%` : '--'}
+                {minuteB && minuteB.evaluated > 0 ? `${((minuteB.accuracy ?? 0) * 100).toFixed(1)}%` : '--'}
               </span>
               <span class="text-muted"> / </span>
               <span class={(freeB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}>
-                {freeB && freeB.evaluated > 0 ? `${(freeB.accuracy * 100).toFixed(1)}%` : '--'}
+                {freeB && freeB.evaluated > 0 ? `${((freeB.accuracy ?? 0) * 100).toFixed(1)}%` : '--'}
               </span>
             </div>
             <div class="sub num">
@@ -208,6 +216,28 @@ export function StatsPage({
             buckets={stats?.bySentiment}
             labelFn={formatSentimentTierLabel}
           />
+          <BreakdownCard
+            title="按信心度胜率"
+            buckets={stats?.byConfidence}
+            labelFn={(k) => `信心 ${k} 分`}
+          />
+          <BreakdownCard
+            title="按主观情绪阶段胜率"
+            buckets={stats?.byPhase}
+            labelFn={(k) => PHASE_LABELS[k as SentimentPhase] ?? k}
+          />
+          <BreakdownCard
+            title="按个股地位胜率"
+            buckets={stats?.byRole}
+            labelFn={(k) => ROLE_LABELS[k as StockRole] ?? k}
+          />
+          {stats?.byPool && Object.keys(stats.byPool).length > 0 && (
+            <BreakdownCard
+              title="按出题标的池胜率"
+              buckets={stats?.byPool}
+              labelFn={(k) => POOL_LABELS[k as QuizPool] ?? k}
+            />
+          )}
         </div>
 
         {/* Full Journal Table */}
@@ -297,6 +327,7 @@ export function StatsPage({
                     <th>股票</th>
                     <th>日期 / 时刻</th>
                     <th>操作</th>
+                    <th>标签</th>
                     <th>信心</th>
                     <th>情绪快照</th>
                     <th class="td-right">次日开盘</th>
@@ -346,6 +377,21 @@ export function StatsPage({
                         <span class={`badge ${actionBadgeClass(e.action)}`}>
                           {ACTION_LABELS[e.action]}
                         </span>
+                      </td>
+                      <td>
+                        <div style={{ display: 'inline-flex', gap: '4px', flexWrap: 'wrap' }}>
+                          {e.sentimentPhase && (
+                            <span class={`badge ${phaseBadgeClass(e.sentimentPhase)}`}>
+                              {PHASE_LABELS[e.sentimentPhase]}
+                            </span>
+                          )}
+                          {e.role && (
+                            <span class={`badge ${roleBadgeClass(e.role)}`}>
+                              {ROLE_LABELS[e.role]}
+                            </span>
+                          )}
+                          {!e.sentimentPhase && !e.role && <span class="text-muted">--</span>}
+                        </div>
                       </td>
                       <td class="num">{e.confidence}/5</td>
                       <td class="text-muted" style={{ fontSize: '11px' }}>

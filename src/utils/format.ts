@@ -6,6 +6,8 @@ import type {
   JournalAction,
   JournalMode,
   QuizPool,
+  SentimentPhase,
+  StockRole,
 } from '../api/types';
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -206,6 +208,52 @@ export const ACTION_LABELS: Record<JournalAction, string> = {
   hold: '持有',
   flat: '观望',
 };
+
+export const PHASE_LABELS: Record<SentimentPhase, string> = {
+  ice: '冰点',
+  repair: '修复',
+  climax: '高潮',
+  ebb: '退潮',
+};
+
+export const PHASE_ORDER: SentimentPhase[] = ['ice', 'repair', 'climax', 'ebb'];
+
+export const ROLE_LABELS: Record<StockRole, string> = {
+  leader: '龙头',
+  follower: '跟风',
+  laggard: '补涨',
+  unknown: '不确定',
+};
+
+export const ROLE_ORDER: StockRole[] = ['leader', 'follower', 'laggard', 'unknown'];
+
+export function phaseBadgeClass(phase: SentimentPhase | string | undefined): string {
+  switch (phase) {
+    case 'ice':
+      return 'badge-accent';
+    case 'repair':
+      return 'badge-down';
+    case 'climax':
+      return 'badge-up';
+    case 'ebb':
+      return 'badge-warn';
+    default:
+      return 'badge-muted';
+  }
+}
+
+export function roleBadgeClass(role: StockRole | string | undefined): string {
+  switch (role) {
+    case 'leader':
+      return 'badge-up';
+    case 'follower':
+      return 'badge-accent';
+    case 'laggard':
+      return 'badge-board';
+    default:
+      return 'badge-muted';
+  }
+}
 
 export const SENTIMENT_TIER_LABELS: Record<string, string> = {
   ice: '冰点 (<25涨停)',

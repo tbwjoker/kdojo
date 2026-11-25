@@ -23,6 +23,25 @@ pub fn valid_code(code: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn valid_pool(pool: &str) -> Result<()> {
+    if matches!(
+        pool,
+        "all" | "limitup" | "broken" | "first_board" | "board2plus"
+    ) {
+        Ok(())
+    } else {
+        Err("不支持的题池".into())
+    }
+}
+
+pub(crate) fn valid_phase(phase: &str) -> Result<()> {
+    if matches!(phase, "ice" | "repair" | "climax" | "ebb") {
+        Ok(())
+    } else {
+        Err("情绪阶段应为 ice、repair、climax 或 ebb".into())
+    }
+}
+
 fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
@@ -606,6 +625,40 @@ impl Engine {
         Ok(rows)
     }
 
+    pub fn sentiment_overview(&self, bucket: &str) -> Result<Vec<SentimentOverview>> {
+        if !matches!(bucket, "week" | "month") {
+            return Err("bucket 应为 week 或 month".into());
+        }
+        let mut groups: BTreeMap<(i32, u32), Vec<&Sentiment>> = BTreeMap::new();
+        for sentiment in self.sentiments.values() {
+            let date = day(&sentiment.date)?;
+            let key = if bucket == "week" {
+                (date.iso_week().year(), date.iso_week().week())
+            } else {
+                (date.year(), date.month())
+            };
+            groups.entry(key).or_default().push(sentiment);
+        }
+        Ok(groups
+            .into_values()
+            .map(|rows| SentimentOverview {
+                start: rows.first().expect("聚合分组非空").date.clone(),
+                end: rows.last().expect("聚合分组非空").date.clone(),
+                n_limit_up_avg: rows.iter().map(|row| row.n_limit_up as f64).sum::<f64>()
+                    / rows.len() as f64,
+                n_limit_down_avg: rows.iter().map(|row| row.n_limit_down as f64).sum::<f64>()
+                    / rows.len() as f64,
+                broken_rate_avg: average(rows.iter().filter_map(|row| row.broken_rate)),
+                max_board_max: rows
+                    .iter()
+                    .map(|row| row.max_board)
+                    .max()
+                    .expect("聚合分组非空"),
+                yday_limitup_ret_avg: average(rows.iter().filter_map(|row| row.yday_limitup_ret)),
+            })
+            .collect())
+    }
+
     pub fn trading_days(&self, start: &str, end: &str) -> Result<Vec<String>> {
         Ok(self
             .sentiment(start, end)?
@@ -713,6 +766,19 @@ impl Engine {
     }
 
     pub fn validate_entry(&mut self, entry: &JournalInput) -> Result<()> {
+        if let Some(pool) = entry.pool.as_deref() {
+            valid_pool(pool)?;
+        }
+        if let Some(phase) = entry.sentiment_phase.as_deref() {
+            valid_phase(phase)?;
+        }
+        if entry
+            .role
+            .as_deref()
+            .is_some_and(|role| !matches!(role, "leader" | "follower" | "laggard" | "unknown"))
+        {
+            return Err("个股地位应为 leader、follower、laggard 或 unknown".into());
+        }
         if !matches!(entry.mode.as_str(), "daily" | "minute" | "free")
             || !matches!(entry.action.as_str(), "buy" | "sell" | "hold" | "flat")
             || !(1..=5).contains(&entry.confidence)
@@ -856,6 +922,11 @@ pub fn checked_limit(limit: Option<usize>, default: usize, maximum: usize) -> Re
         return Err(format!("limit 应在 1 到 {maximum} 之间"));
     }
     Ok(limit)
+}
+
+fn average(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let (sum, count) = values.fold((0., 0usize), |(sum, count), value| (sum + value, count + 1));
+    (count > 0).then(|| sum / count as f64)
 }
 
 fn date_range(start: &str, end: &str) -> Result<()> {

@@ -1,9 +1,10 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import {
   Check,
   Columns2,
   Eye,
   EyeOff,
+  FileText,
   LogOut,
   Pause,
   Play,
@@ -14,11 +15,15 @@ import {
   StepForward,
   X,
 } from 'lucide-preact';
-import type { ChartPeriod, JournalAction } from '../api/types';
+import type { ChartPeriod, JournalAction, SentimentPhase, StockRole } from '../api/types';
 import type { BlindSession, ReplaySession } from '../state/types';
 import {
   ACTION_LABELS,
   PERIOD_ITEMS,
+  PHASE_LABELS,
+  PHASE_ORDER,
+  ROLE_LABELS,
+  ROLE_ORDER,
   actionBadgeClass,
   formatPct,
   formatPrice,
@@ -28,6 +33,12 @@ import { getAccountSummary } from '../utils/simAccount';
 import { tip } from './Tooltip';
 
 const REPLAY_SPEEDS = [0.5, 1, 2, 5, 10] as const;
+const STAGE3_TEMPLATE = '情绪：\n地位：\n判断：';
+
+export interface JournalTagExtra {
+  sentimentPhase?: SentimentPhase;
+  role?: StockRole;
+}
 
 interface ReplayBarProps {
   replay: ReplaySession | null;
@@ -41,19 +52,51 @@ interface ReplayBarProps {
   onReplayChangePeriod: (p: ChartPeriod) => void;
   onReplayJumpRealtime: () => void;
   onReplayExit: () => void;
-  onReplayTrade: (action: 'buy' | 'sell', shares: number, note: string, confidence: number) => void;
+  onReplayTrade: (
+    action: 'buy' | 'sell',
+    shares: number,
+    note: string,
+    confidence: number,
+    extra?: JournalTagExtra
+  ) => void;
   onReplayChangeLotSize: (shares: number) => void;
   // Blind Test handlers
   blindConfidence: number;
   onChangeBlindConfidence: (c: number) => void;
+  blindPhase: SentimentPhase | undefined;
+  onChangeBlindPhase: (p: SentimentPhase | undefined) => void;
+  blindRole: StockRole | undefined;
+  onChangeBlindRole: (r: StockRole | undefined) => void;
   onBlindTogglePlay: () => void;
   onBlindStep: () => void;
   onBlindSpeed: (s: 0.5 | 1 | 2 | 5 | 10) => void;
-  onBlindJudge: (action: JournalAction | 'skip', confidence: number, note: string) => void;
+  onBlindJudge: (
+    action: JournalAction | 'skip',
+    confidence: number,
+    note: string,
+    extra?: JournalTagExtra
+  ) => void;
   onBlindReveal: () => void;
   onBlindRestart: () => void;
   onBlindExit: () => void;
   onBlindToggleDailyContext: () => void;
+}
+
+function updateTemplateLine(note: string, prefix: string, value: string | undefined): string {
+  const lines = note.split('\n');
+  const idx = lines.findIndex((l) => l.startsWith(prefix));
+  if (idx < 0) return note;
+  const rest = lines[idx].slice(prefix.length).trim();
+  const knownVals = new Set([
+    '',
+    ...Object.values(PHASE_LABELS),
+    ...Object.values(ROLE_LABELS),
+  ]);
+  if (knownVals.has(rest)) {
+    lines[idx] = `${prefix}${value ?? ''}`;
+    return lines.join('\n');
+  }
+  return note;
 }
 
 export function ReplayBar({
@@ -71,6 +114,10 @@ export function ReplayBar({
   onReplayChangeLotSize,
   blindConfidence,
   onChangeBlindConfidence,
+  blindPhase,
+  onChangeBlindPhase,
+  blindRole,
+  onChangeBlindRole,
   onBlindTogglePlay,
   onBlindStep,
   onBlindSpeed,
@@ -82,6 +129,23 @@ export function ReplayBar({
 }: ReplayBarProps) {
   const [pickDate, setPickDate] = useState(defaultDate);
   const [note, setNote] = useState('');
+  const [useTemplate, setUseTemplate] = useState(false);
+  const [replayPhase, setReplayPhase] = useState<SentimentPhase | undefined>(undefined);
+  const [replayRole, setReplayRole] = useState<StockRole | undefined>(undefined);
+
+  const isStage3Blind = Boolean(blind?.tags?.includes('stage3'));
+
+  // Auto-activate 3-line template when entering a Stage 3 training blind session
+  useEffect(() => {
+    if (blind && blind.tags?.includes('stage3')) {
+      setUseTemplate(true);
+      setNote(STAGE3_TEMPLATE);
+    } else if (blind) {
+      setUseTemplate(false);
+      setNote('');
+    }
+  }, [blind?.quizId]);
+
   const confidence = blindConfidence;
   const setConfidence = onChangeBlindConfidence;
 
@@ -214,7 +278,7 @@ export function ReplayBar({
           </div>
         </div>
 
-        {/* Row 2: A-share T+1 Simulated Position & Order Controls */}
+        {/* Row 2: A-share T+1 Simulated Position & Order Controls + Optional Phase/Role Tags */}
         <div class="replay-row">
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
             <select
@@ -236,7 +300,10 @@ export function ReplayBar({
               class="btn btn-sm btn-buy"
               disabled={atEnd}
               onClick={() => {
-                onReplayTrade('buy', replay.account.lotSize, note.trim(), confidence);
+                onReplayTrade('buy', replay.account.lotSize, note.trim(), confidence, {
+                  sentimentPhase: replayPhase,
+                  role: replayRole,
+                });
                 setNote('');
               }}
               {...tip('按次根开盘价成交买入并写入日志', undefined, 'top')}
@@ -250,7 +317,10 @@ export function ReplayBar({
               disabled={atEnd || summary.sellableShares === 0}
               onClick={() => {
                 const qty = Math.min(replay.account.lotSize, summary.sellableShares);
-                onReplayTrade('sell', qty, note.trim(), confidence);
+                onReplayTrade('sell', qty, note.trim(), confidence, {
+                  sentimentPhase: replayPhase,
+                  role: replayRole,
+                });
                 setNote('');
               }}
               {...tip(
@@ -267,10 +337,38 @@ export function ReplayBar({
             </button>
           </div>
 
+          <div class="inline-tag-strip" {...tip('情绪阶段标签（可选）', undefined, 'top')}>
+            <span class="inline-tag-lbl">情绪</span>
+            {PHASE_ORDER.map((p) => (
+              <button
+                key={p}
+                type="button"
+                class={`tag-pill tag-pill-xs phase-${p} ${replayPhase === p ? 'active' : ''}`}
+                onClick={() => setReplayPhase((cur) => (cur === p ? undefined : p))}
+              >
+                {PHASE_LABELS[p]}
+              </button>
+            ))}
+          </div>
+
+          <div class="inline-tag-strip" {...tip('个股地位标签（可选）', undefined, 'top')}>
+            <span class="inline-tag-lbl">地位</span>
+            {ROLE_ORDER.map((r) => (
+              <button
+                key={r}
+                type="button"
+                class={`tag-pill tag-pill-xs role-${r} ${replayRole === r ? 'active' : ''}`}
+                onClick={() => setReplayRole((cur) => (cur === r ? undefined : r))}
+              >
+                {ROLE_LABELS[r]}
+              </button>
+            ))}
+          </div>
+
           <input
             type="text"
             class="input input-sm"
-            style={{ width: '172px' }}
+            style={{ width: '150px' }}
             placeholder="买卖理由备注（入日志）..."
             value={note}
             onInput={(e) => setNote((e.target as HTMLInputElement).value)}
@@ -328,6 +426,31 @@ export function ReplayBar({
     const lastRec = blind.records.length > 0 ? blind.records[blind.records.length - 1] : null;
     const summary = getAccountSummary(blind.account, blind.lastClose, blind.cursorDate);
 
+    const submitBlindAction = (action: JournalAction) => {
+      const cleaned = note.trim() === STAGE3_TEMPLATE.trim() ? '' : note.trim();
+      onBlindJudge(action, confidence, cleaned, {
+        sentimentPhase: blindPhase,
+        role: blindRole,
+      });
+      setNote(useTemplate ? STAGE3_TEMPLATE : '');
+    };
+
+    const toggleBlindPhase = (p: SentimentPhase) => {
+      const next = blindPhase === p ? undefined : p;
+      onChangeBlindPhase(next);
+      if (useTemplate) {
+        setNote((cur) => updateTemplateLine(cur, '情绪：', next ? PHASE_LABELS[next] : undefined));
+      }
+    };
+
+    const toggleBlindRole = (r: StockRole) => {
+      const next = blindRole === r ? undefined : r;
+      onChangeBlindRole(next);
+      if (useTemplate) {
+        setNote((cur) => updateTemplateLine(cur, '地位：', next ? ROLE_LABELS[next] : undefined));
+      }
+    };
+
     return (
       <div class="replay-bar blind-theme">
         {/* Row 1: Blind test status & playback */}
@@ -336,6 +459,8 @@ export function ReplayBar({
             <EyeOff size={12} strokeWidth={1.9} />
             {isDaily ? '日线盲测' : '分时盲测'}
           </span>
+          {isStage3Blind && <span class="badge badge-warn">阶段 3 训练</span>}
+          {blind.tags?.includes('stage4') && <span class="badge badge-board">阶段 4 训练</span>}
           <span class="badge badge-muted mono">
             {blind.revealed
               ? `${blind.name} (${blind.code}) · ${blind.cursorDate}${
@@ -450,123 +575,170 @@ export function ReplayBar({
           </div>
         </div>
 
-        {/* Row 2: Judgment & Simulated Order controls */}
+        {/* Row 2: Judgment Actions + Quick Tags (Phase / Role) + Confidence */}
         {!isFinished && (
-          <div class="replay-row">
-            {isDaily ? (
-              <>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-buy"
-                  onClick={() => {
-                    onBlindJudge('buy', confidence, note.trim());
-                    setNote('');
-                  }}
-                >
-                  看多/买入 <kbd class="kbd">B</kbd>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-active"
-                  onClick={() => {
-                    onBlindJudge('hold', confidence, note.trim());
-                    setNote('');
-                  }}
-                >
-                  持有 <kbd class="kbd">H</kbd>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-sell"
-                  onClick={() => {
-                    onBlindJudge('sell', confidence, note.trim());
-                    setNote('');
-                  }}
-                >
-                  卖出 <kbd class="kbd">S</kbd>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onClick={() => {
-                    onBlindJudge('flat', confidence, note.trim());
-                    setNote('');
-                  }}
-                >
-                  观望 <kbd class="kbd">F</kbd>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-buy"
-                  onClick={() => {
-                    onBlindJudge('buy', confidence, note.trim());
-                    setNote('');
-                  }}
-                >
-                  买入（次分钟开盘） <kbd class="kbd">B</kbd>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onClick={() => {
-                    onBlindJudge('flat', confidence, note.trim());
-                    setNote('');
-                  }}
-                >
-                  放弃/观望 <kbd class="kbd">F</kbd>
-                </button>
-              </>
-            )}
+          <>
+            <div class="replay-row">
+              {isDaily ? (
+                <>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-buy"
+                    onClick={() => submitBlindAction('buy')}
+                  >
+                    看多/买入 <kbd class="kbd">B</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-active"
+                    onClick={() => submitBlindAction('hold')}
+                  >
+                    持有 <kbd class="kbd">H</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-sell"
+                    onClick={() => submitBlindAction('sell')}
+                  >
+                    卖出 <kbd class="kbd">S</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => submitBlindAction('flat')}
+                  >
+                    观望 <kbd class="kbd">F</kbd>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-buy"
+                    onClick={() => submitBlindAction('buy')}
+                  >
+                    买入（次分钟开盘） <kbd class="kbd">B</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => submitBlindAction('flat')}
+                  >
+                    放弃/观望 <kbd class="kbd">F</kbd>
+                  </button>
+                </>
+              )}
 
-            <div class="conf-strip" {...tip('判断信心度', '1-5', 'top')}>
-              <span class="text-muted" style={{ fontSize: '11px', marginRight: '3px' }}>
-                信心
-              </span>
-              {[1, 2, 3, 4, 5].map((lv) => (
-                <button
-                  key={lv}
-                  type="button"
-                  class={`conf-dot num ${confidence === lv ? 'active' : ''}`}
-                  onClick={() => setConfidence(lv)}
-                >
-                  {lv}
-                </button>
-              ))}
+              <div class="conf-strip" {...tip('判断信心度', '1-5', 'top')}>
+                <span class="text-muted" style={{ fontSize: '11px', marginRight: '3px' }}>
+                  信心
+                </span>
+                {[1, 2, 3, 4, 5].map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    class={`conf-dot num ${confidence === lv ? 'active' : ''}`}
+                    onClick={() => setConfidence(lv)}
+                  >
+                    {lv}
+                  </button>
+                ))}
+              </div>
+
+              <div class="inline-tag-strip" data-testid="blind-phase-picker">
+                <span class="inline-tag-lbl">情绪阶段</span>
+                {PHASE_ORDER.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    class={`tag-pill tag-pill-xs phase-${p} ${blindPhase === p ? 'active' : ''}`}
+                    onClick={() => toggleBlindPhase(p)}
+                  >
+                    {PHASE_LABELS[p]}
+                  </button>
+                ))}
+              </div>
+
+              <div class="inline-tag-strip" data-testid="blind-role-picker">
+                <span class="inline-tag-lbl">个股地位</span>
+                {ROLE_ORDER.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    class={`tag-pill tag-pill-xs role-${r} ${blindRole === r ? 'active' : ''}`}
+                    onClick={() => toggleBlindRole(r)}
+                  >
+                    {ROLE_LABELS[r]}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                class={`btn btn-sm ${useTemplate ? 'btn-active' : 'btn-ghost'}`}
+                onClick={() => {
+                  const next = !useTemplate;
+                  setUseTemplate(next);
+                  if (next && !note.trim()) {
+                    let tpl = STAGE3_TEMPLATE;
+                    if (blindPhase) tpl = updateTemplateLine(tpl, '情绪：', PHASE_LABELS[blindPhase]);
+                    if (blindRole) tpl = updateTemplateLine(tpl, '地位：', ROLE_LABELS[blindRole]);
+                    setNote(tpl);
+                  } else if (!next && note.trim() === STAGE3_TEMPLATE.trim()) {
+                    setNote('');
+                  }
+                }}
+                {...tip('切换三行备注模板（情绪/地位/判断）', undefined, 'top')}
+              >
+                <FileText size={11} strokeWidth={1.9} />
+                三行模板
+              </button>
+
+              <div class="sim-stats-strip" style={{ marginLeft: 'auto' }}>
+                <span class="sim-stat-item">
+                  <span class="lbl">持仓</span>
+                  <span class="val">{summary.totalShares}股</span>
+                </span>
+                <span class="sim-stat-item">
+                  <span class="lbl">浮盈</span>
+                  <span class={`val ${pctColorClass(summary.unrealizedPnl)}`}>
+                    {summary.unrealizedPnl >= 0 ? '+' : ''}
+                    {summary.unrealizedPnl.toFixed(0)}
+                  </span>
+                </span>
+                <span class="sim-stat-item">
+                  <span class="lbl">已实现</span>
+                  <span class={`val ${pctColorClass(summary.realizedPnl)}`}>
+                    {summary.realizedPnl >= 0 ? '+' : ''}
+                    {summary.realizedPnl.toFixed(0)}
+                  </span>
+                </span>
+              </div>
             </div>
 
-            <input
-              type="text"
-              class="input input-sm"
-              style={{ flex: 1, minWidth: '140px', maxWidth: '280px' }}
-              placeholder="输入判断依据备注..."
-              value={note}
-              onInput={(e) => setNote((e.target as HTMLInputElement).value)}
-            />
-
-            <div class="sim-stats-strip" style={{ marginLeft: 'auto' }}>
-              <span class="sim-stat-item">
-                <span class="lbl">持仓</span>
-                <span class="val">{summary.totalShares}股</span>
-              </span>
-              <span class="sim-stat-item">
-                <span class="lbl">浮盈</span>
-                <span class={`val ${pctColorClass(summary.unrealizedPnl)}`}>
-                  {summary.unrealizedPnl >= 0 ? '+' : ''}
-                  {summary.unrealizedPnl.toFixed(0)}
-                </span>
-              </span>
-              <span class="sim-stat-item">
-                <span class="lbl">已实现</span>
-                <span class={`val ${pctColorClass(summary.realizedPnl)}`}>
-                  {summary.realizedPnl >= 0 ? '+' : ''}
-                  {summary.realizedPnl.toFixed(0)}
-                </span>
-              </span>
+            {/* Row 3: Note input or 3-line Stage 3 template */}
+            <div class="replay-row">
+              {useTemplate ? (
+                <textarea
+                  class="input blind-template-textarea"
+                  data-testid="blind-template-note"
+                  rows={3}
+                  placeholder={'情绪：现在是什么阶段\n地位：龙头/跟风/补涨\n判断：为什么看多或观望'}
+                  value={note}
+                  onInput={(e) => setNote((e.target as HTMLTextAreaElement).value)}
+                />
+              ) : (
+                <input
+                  type="text"
+                  class="input input-sm"
+                  style={{ flex: 1, minWidth: '220px' }}
+                  placeholder="输入判断依据备注（可点右侧“三行模板”按 情绪/地位/判断 记录）..."
+                  value={note}
+                  onInput={(e) => setNote((e.target as HTMLInputElement).value)}
+                />
+              )}
             </div>
-          </div>
+          </>
         )}
       </div>
     );

@@ -113,6 +113,27 @@ pub struct Sentiment {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SentimentOverview {
+    pub start: String,
+    pub end: String,
+    pub n_limit_up_avg: f64,
+    pub n_limit_down_avg: f64,
+    pub broken_rate_avg: Option<f64>,
+    pub max_board_max: i32,
+    pub yday_limitup_ret_avg: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseCheckin {
+    pub date: String,
+    pub phase: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LadderEntry {
     pub code: String,
     pub name: String,
@@ -149,6 +170,14 @@ pub struct JournalInput {
     pub confidence: u8,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentiment_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -223,6 +252,11 @@ pub struct Stats {
     pub by_mode: BTreeMap<String, Counts>,
     pub by_action: BTreeMap<String, Counts>,
     pub by_sentiment: BTreeMap<String, Counts>,
+    pub by_confidence: BTreeMap<String, Counts>,
+    pub by_pool: BTreeMap<String, Counts>,
+    pub by_phase: BTreeMap<String, Counts>,
+    pub by_role: BTreeMap<String, Counts>,
+    pub by_month: BTreeMap<String, Counts>,
 }
 
 #[derive(Debug, Serialize)]

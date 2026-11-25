@@ -11,17 +11,24 @@ import type {
   JournalMode,
   JournalOutcome,
   JournalStats,
+  JournalStatsParams,
   LadderStock,
   MetaInfo,
+  OverviewBucket,
+  PhaseCheckin,
   QuizInfo,
   QuizMode,
   QuizPool,
   SavedDrawing,
   SentimentDay,
+  SentimentOverviewBucket,
+  SentimentPhase,
   Settings,
   SettingsPatch,
   StatBucket,
+  StockRole,
   SymbolItem,
+  TrainingData,
   WatchlistItem,
 } from './types';
 import {
@@ -85,14 +92,16 @@ function limitPctForBoard(board: BoardType): number {
   return 0.1;
 }
 
-function generateTradingDays(startIso: string, count: number): string[] {
+function generateTradingDaysRange(startIso: string, endIso: string): string[] {
   const days: string[] = [];
   const d = new Date(`${startIso}T00:00:00Z`);
-  while (days.length < count) {
+  while (true) {
+    const iso = d.toISOString().slice(0, 10);
+    if (iso > endIso) break;
     const dow = d.getUTCDay();
     if (dow !== 0 && dow !== 6) {
       // Skip a few golden-week dates for realism
-      const mmdd = d.toISOString().slice(5, 10);
+      const mmdd = iso.slice(5, 10);
       if (
         mmdd !== '01-01' &&
         mmdd !== '05-01' &&
@@ -104,13 +113,32 @@ function generateTradingDays(startIso: string, count: number): string[] {
         mmdd !== '10-04' &&
         mmdd !== '10-07'
       ) {
-        days.push(d.toISOString().slice(0, 10));
+        days.push(iso);
       }
     }
     d.setUTCDate(d.getUTCDate() + 1);
   }
   return days;
 }
+
+const HISTORIC_REGIME_PULSES: Array<{
+  date: string;
+  waveBoost: number;
+  limitUpDelta: number;
+  limitDownDelta: number;
+  brokenBoost: number;
+  ydayRetDelta: number;
+  maxBoardMin?: number;
+}> = [
+  { date: '2015-06-15', waveBoost: -1.1, limitUpDelta: -30, limitDownDelta: 120, brokenBoost: 0.25, ydayRetDelta: -4.2 },
+  { date: '2016-01-04', waveBoost: -1.35, limitUpDelta: -42, limitDownDelta: 160, brokenBoost: 0.28, ydayRetDelta: -5.4 },
+  { date: '2019-02-25', waveBoost: 1.25, limitUpDelta: 110, limitDownDelta: -25, brokenBoost: -0.14, ydayRetDelta: 4.5, maxBoardMin: 8 },
+  { date: '2020-07-06', waveBoost: 1.35, limitUpDelta: 125, limitDownDelta: -25, brokenBoost: -0.15, ydayRetDelta: 5.1, maxBoardMin: 7 },
+  { date: '2024-02-05', waveBoost: -1.4, limitUpDelta: -45, limitDownDelta: 190, brokenBoost: 0.24, ydayRetDelta: -5.8 },
+  { date: '2024-02-08', waveBoost: 1.15, limitUpDelta: 96, limitDownDelta: -35, brokenBoost: -0.12, ydayRetDelta: 4.2, maxBoardMin: 6 },
+  { date: '2024-09-24', waveBoost: 1.3, limitUpDelta: 118, limitDownDelta: -30, brokenBoost: -0.14, ydayRetDelta: 4.9, maxBoardMin: 8 },
+  { date: '2024-10-08', waveBoost: 0.25, limitUpDelta: 55, limitDownDelta: 18, brokenBoost: 0.32, ydayRetDelta: -1.6, maxBoardMin: 6 },
+];
 
 interface MockDailyRow extends Bar {
   date: string;
@@ -132,7 +160,7 @@ class MockMarketStore {
   readonly stockByCode = new Map<string, MockStockDef>();
 
   constructor() {
-    this.tradingDays = generateTradingDays('2024-01-02', 460);
+    this.tradingDays = generateTradingDaysRange('2015-01-05', '2025-12-31');
     this.minuteStartDate = this.tradingDays[Math.max(0, this.tradingDays.length - 120)];
     for (const s of MOCK_STOCKS) {
       this.stockByCode.set(s.code, s);
@@ -142,14 +170,55 @@ class MockMarketStore {
 
   private buildDailyAndSentiment(): void {
     const nDays = this.tradingDays.length;
+    const dateToIdx = new Map<string, number>();
+    for (let i = 0; i < nDays; i++) dateToIdx.set(this.tradingDays[i], i);
+
+    const pulseByIdx = new Map<number, (typeof HISTORIC_REGIME_PULSES)[number]>();
+    const waveOffset = new Float64Array(nDays);
+    for (const pulse of HISTORIC_REGIME_PULSES) {
+      const idx = dateToIdx.get(pulse.date);
+      if (idx === undefined) continue;
+      pulseByIdx.set(idx, pulse);
+      for (let d = -6; d <= 10; d++) {
+        const j = idx + d;
+        if (j >= 0 && j < nDays) {
+          const decay = Math.exp(-Math.abs(d) / (d >= 0 ? 4.5 : 2.5));
+          waveOffset[j] += pulse.waveBoost * decay;
+        }
+      }
+    }
+
     // Generate an underlying market cycle wave for cohesive sentiment & stocks
     const marketWave: number[] = [];
     const randMkt = mulberry32(20250924);
     let regime = 0;
     for (let i = 0; i < nDays; i++) {
-      const cycle = Math.sin(i / 17) * 0.55 + Math.cos(i / 41) * 0.35;
-      regime = regime * 0.72 + (randMkt() - 0.48) * 0.8 + cycle * 0.28;
-      marketWave.push(regime);
+      const cycle = Math.sin(i / 17) * 0.55 + Math.cos(i / 41) * 0.35 + Math.sin(i / 130) * 0.25;
+      regime = regime * 0.72 + (randMkt() - 0.48) * 0.8 + cycle * 0.26;
+      marketWave.push(regime + waveOffset[i]);
+    }
+
+    // Curated iconic leader runs (5-7 boards) in 2024-2025 so Stage 2 "推荐龙头" has vivid multi-board examples
+    const scriptedLeaders: Array<{ code: string; peakDate: string; boards: number }> = [
+      { code: '601127.SH', peakDate: '2024-10-08', boards: 7 },
+      { code: '600418.SH', peakDate: '2025-03-14', boards: 6 },
+      { code: '300059.SZ', peakDate: '2024-09-30', boards: 5 },
+      { code: '603019.SH', peakDate: '2025-06-18', boards: 6 },
+      { code: '000977.SZ', peakDate: '2025-09-12', boards: 5 },
+      { code: '300418.SZ', peakDate: '2025-11-11', boards: 5 },
+    ];
+    const scriptedMap = new Map<string, Set<number>>();
+    for (const sl of scriptedLeaders) {
+      const peakIdx = dateToIdx.get(sl.peakDate);
+      if (peakIdx === undefined) continue;
+      let set = scriptedMap.get(sl.code);
+      if (!set) {
+        set = new Set<number>();
+        scriptedMap.set(sl.code, set);
+      }
+      for (let k = 0; k < sl.boards; k++) {
+        if (peakIdx - k >= 1) set.add(peakIdx - k);
+      }
     }
 
     // Generate daily series per stock
@@ -161,15 +230,17 @@ class MockMarketStore {
       let streak = 0;
       let hotRunLeft = 0;
       let prevVol = stock.circSharesYi * 1e8 * 0.02;
+      const forcedDays = scriptedMap.get(stock.code);
 
       for (let i = 0; i < nDays; i++) {
         const date = this.tradingDays[i];
         const wave = marketWave[i];
         const limitUp = round2(prevClose * (1 + limPct));
         const limitDown = round2(prevClose * (1 - limPct));
+        const isScriptedBoard = Boolean(forcedDays?.has(i));
 
         // Occasionally kick off a short-term momentum run (2-5 boards) on active stocks
-        if (hotRunLeft === 0 && stock.volatility >= 0.03 && wave > 0.35 && rng() < 0.016) {
+        if (!isScriptedBoard && hotRunLeft === 0 && stock.volatility >= 0.03 && wave > 0.35 && rng() < 0.014) {
           hotRunLeft = 2 + Math.floor(rng() * 3);
         }
 
@@ -181,7 +252,15 @@ class MockMarketStore {
         let isLimitUp = false;
         let broken = false;
 
-        if (hotRunLeft > 0) {
+        if (isScriptedBoard) {
+          const gap = (0.018 + rng() * 0.045) * (limPct / 0.1);
+          open = Math.min(limitUp, Math.max(limitDown, round2(prevClose * (1 + gap))));
+          high = limitUp;
+          close = limitUp;
+          low = Math.max(limitDown, Math.min(open, round2(open * (1 - rng() * 0.025))));
+          touchedUp = true;
+          isLimitUp = true;
+        } else if (hotRunLeft > 0) {
           hotRunLeft--;
           const gap = (rng() * 0.05 + 0.015) * (limPct / 0.1);
           open = Math.min(limitUp, Math.max(limitDown, round2(prevClose * (1 + gap))));
@@ -204,11 +283,12 @@ class MockMarketStore {
             hotRunLeft = 0;
           }
         } else {
-          const drift = wave * 0.0085 + (rng() - 0.493) * stock.volatility * 1.9;
-          const openGap = (rng() - 0.5) * stock.volatility * 0.7 + wave * 0.003;
+          // Gentle mean-reversion toward basePrice over multi-year span so prices stay realistic
+          const meanPull = Math.log(stock.basePrice / Math.max(4, prevClose)) * 0.004;
+          const drift = wave * 0.0075 + meanPull + (rng() - 0.495) * stock.volatility * 1.85;
+          const openGap = (rng() - 0.5) * stock.volatility * 0.65 + wave * 0.0025;
           open = round2(prevClose * (1 + openGap));
           let rawClose = round2(prevClose * (1 + drift));
-          // Occasional natural first board
           if (rawClose >= limitUp * 0.996) {
             rawClose = limitUp;
           } else if (rawClose <= limitDown * 1.004) {
@@ -222,7 +302,6 @@ class MockMarketStore {
           high = Math.min(limitUp, round2(Math.max(open, close) * (1 + upperWick)));
           low = Math.max(limitDown, round2(Math.min(open, close) * (1 - lowerWick)));
 
-          // Occasional touched-up broken board
           if (high >= limitUp - 0.01 && close < limitUp) {
             high = limitUp;
             touchedUp = true;
@@ -245,14 +324,14 @@ class MockMarketStore {
         const pctChg = round2(((close - prevClose) / prevClose) * 100);
         const turnBase = (stock.volatility * 75 + (isLimitUp || broken ? 4.8 : 0)) * (0.65 + rng() * 1.15);
         const turnover = round2(Math.min(35, Math.max(0.4, turnBase)));
-        const volume = Math.round((turnover / 100) * stock.circSharesYi * 1e8 / 100) * 100; // 股, multiple of 100
+        const volume = Math.round((turnover / 100) * stock.circSharesYi * 1e8 / 100) * 100;
         const avgPrice = (open + high + low + close) / 4;
         const amount = Math.round(volume * avgPrice);
         const volumeRatio = round2(prevVol > 0 ? Math.min(6, Math.max(0.35, volume / prevVol)) : 1);
         prevVol = prevVol * 0.6 + volume * 0.4;
 
-        // Simulated dividend/split factor change mid-2025 so qfq/hfq/none differ visibly
-        const factor = i >= 300 ? 1.06 : i >= 140 ? 1.03 : 1.0;
+        // Simulated dividend/split factor change so qfq/hfq/none differ visibly
+        const factor = i >= nDays - 150 ? 1.06 : i >= nDays - 400 ? 1.03 : 1.0;
 
         rows.push({
           date,
@@ -276,7 +355,7 @@ class MockMarketStore {
           factor,
         });
 
-        prevClose = Math.max(3.5, close);
+        prevClose = Math.max(4.0, close);
       }
       this.dailyMap.set(stock.code, rows);
     }
@@ -286,14 +365,15 @@ class MockMarketStore {
     for (let i = 0; i < nDays; i++) {
       const date = this.tradingDays[i];
       const w = marketWave[i];
-      const heat = Math.max(0, Math.min(1, 0.5 + w * 0.42 + (rngSent() - 0.5) * 0.2));
+      const pulse = pulseByIdx.get(i);
+      const heat = Math.max(0, Math.min(1, 0.5 + w * 0.4 + (rngSent() - 0.5) * 0.18));
 
-      const nStocks = 5120 + Math.floor((i / nDays) * 140);
-      const upRatio = Math.max(0.12, Math.min(0.9, 0.25 + heat * 0.58 + (rngSent() - 0.5) * 0.1));
+      const yearNum = Number(date.slice(0, 4));
+      const nStocks = Math.round(2700 + Math.max(0, yearNum - 2015) * 245 + (i % 60));
+      const upRatio = Math.max(0.06, Math.min(0.94, 0.24 + heat * 0.6 + (rngSent() - 0.5) * 0.1));
       const nUp = Math.round(nStocks * upRatio);
-      const nDown = Math.max(100, nStocks - nUp - Math.round(60 + rngSent() * 80));
+      const nDown = Math.max(80, nStocks - nUp - Math.round(50 + rngSent() * 70));
 
-      // Count actual boards in mock stocks so ladder matches maxBoard
       let stockLu = 0;
       let stockBr = 0;
       let actualMaxBoard = 1;
@@ -311,12 +391,22 @@ class MockMarketStore {
         }
       }
 
-      const nLimitUp = Math.max(stockLu + 10, Math.round(14 + heat * 108 + (rngSent() - 0.4) * 20));
-      const nLimitDown = Math.max(0, Math.round((1 - heat) * 42 + (rngSent() - 0.5) * 10));
-      const nBroken = Math.max(stockBr + 4, Math.round(nLimitUp * (0.16 + (1 - heat) * 0.34 + rngSent() * 0.12)));
+      const rawLu = Math.round(14 + heat * 106 + (rngSent() - 0.4) * 18 + (pulse?.limitUpDelta ?? 0));
+      const nLimitUp = Math.max(stockLu + 4, rawLu);
+      const rawLd = Math.round((1 - heat) * 40 + (rngSent() - 0.5) * 10 + (pulse?.limitDownDelta ?? 0));
+      const nLimitDown = Math.max(0, rawLd);
+      const rawBrokenRatio = Math.max(
+        0.08,
+        Math.min(0.72, 0.17 + (1 - heat) * 0.32 + rngSent() * 0.11 + (pulse?.brokenBoost ?? 0))
+      );
+      const nBroken = Math.max(
+        stockBr + 3,
+        Math.round((nLimitUp * rawBrokenRatio) / Math.max(0.15, 1 - rawBrokenRatio))
+      );
       const brokenRate = Math.round((nBroken / Math.max(1, nLimitUp + nBroken)) * 1000) / 1000;
 
-      const maxBoard = Math.max(actualMaxBoard, Math.min(9, Math.max(2, Math.round(2 + heat * 5 + (rngSent() - 0.4) * 2))));
+      const baseMaxBoard = Math.min(5, Math.max(2, Math.round(2 + heat * 2.5 + (rngSent() - 0.4) * 1.2)));
+      const maxBoard = Math.max(actualMaxBoard, pulse?.maxBoardMin ?? 0, baseMaxBoard);
       const boardLadder: Record<string, number> = {};
       let remaining = nLimitUp;
       for (let b = maxBoard; b >= 2; b--) {
@@ -330,10 +420,10 @@ class MockMarketStore {
       }
       boardLadder['1'] = Math.max(1, remaining);
 
-      const ydayLimitupRet = round2((heat - 0.44) * 6.8 + (rngSent() - 0.5) * 1.6);
-      const ydayBoardRet = round2(ydayLimitupRet * 1.18 + (rngSent() - 0.5) * 1.8);
-      const totalAmountYi = Math.round(6800 + heat * 13500 + (rngSent() - 0.5) * 1800);
-      const totalAmount = totalAmountYi * 1e8; // 元 per SPEC
+      const ydayLimitupRet = round2((heat - 0.44) * 6.8 + (rngSent() - 0.5) * 1.5 + (pulse?.ydayRetDelta ?? 0));
+      const ydayBoardRet = round2(ydayLimitupRet * 1.18 + (rngSent() - 0.5) * 1.7);
+      const totalAmountYi = Math.round(5200 + heat * 14500 + (yearNum >= 2024 ? 2200 : 0) + (rngSent() - 0.5) * 1800);
+      const totalAmount = totalAmountYi * 1e8;
 
       const day: SentimentDay = {
         date,
@@ -451,7 +541,9 @@ function getStore(): MockMarketStore {
 const LS_SETTINGS = 'kdojo_mock_settings_v1';
 const LS_WATCHLIST = 'kdojo_mock_watchlist_v1';
 const LS_DRAWINGS = 'kdojo_mock_drawings_v1';
-const LS_JOURNAL = 'kdojo_mock_journal_v1';
+const LS_JOURNAL = 'kdojo_mock_journal_v2';
+const LS_TRAINING = 'kdojo_mock_training_v1';
+const LS_CHECKINS = 'kdojo_mock_checkins_v1';
 
 const DEFAULT_WATCHLIST_CODES = [
   '601127.SH',
@@ -504,92 +596,259 @@ function getInitialSettings(): Settings {
 function seedDefaultJournal(): JournalEntry[] {
   const store = getStore();
   const days = store.tradingDays;
-  const samples: Array<{
+  const rng = mulberry32(20251201);
+  const entries: JournalEntry[] = [];
+  let nextId = 1;
+
+  // Helper that aligns action with desired correctness so outcome calculation matches realistic win-rate profile
+  const pushSeed = (cfg: {
     code: string;
     mode: JournalMode;
-    offset: number;
-    action: JournalAction;
+    offsetFromEnd: number;
+    createdDate: string;
     confidence: number;
-    note: string;
+    wantCorrect: boolean;
+    pool?: QuizPool;
+    tags?: string[];
+    sentimentPhase?: SentimentPhase;
+    role?: StockRole;
     stepTime?: string;
-  }> = [
-    {
-      code: '601127.SH',
-      mode: 'daily',
-      offset: 18,
-      action: 'buy',
-      confidence: 4,
-      note: '放量反包站上5日线，情绪温和回暖，博弈二波启动',
-    },
-    {
-      code: '300059.SZ',
-      mode: 'minute',
-      offset: 14,
-      action: 'buy',
-      confidence: 5,
-      stepTime: '10:15',
-      note: '分时回踩均价线承接强，板块协同拉升，半路低吸',
-    },
-    {
-      code: '688981.SH',
-      mode: 'daily',
-      offset: 11,
-      action: 'flat',
-      confidence: 3,
-      note: '高位放巨量滞涨且炸板率抬升，控制回撤先观望',
-    },
-    {
-      code: '300308.SZ',
-      mode: 'free',
-      offset: 8,
-      action: 'buy',
-      confidence: 4,
-      note: '缩量回踩20日线企稳，模拟建仓1手',
-    },
-    {
-      code: '300308.SZ',
-      mode: 'free',
-      offset: 5,
-      action: 'sell',
-      confidence: 4,
-      note: '冲高遇前高压力，兑现利润',
-    },
-    {
-      code: '603019.SH',
-      mode: 'minute',
-      offset: 6,
-      action: 'flat',
-      confidence: 3,
-      stepTime: '13:42',
-      note: '午后拉升无量配合，防假突破不追高',
-    },
-  ];
-
-  return samples.map((s, idx) => {
-    const dayIdx = Math.max(30, days.length - s.offset);
+    note: string;
+    forcedAction?: JournalAction;
+  }) => {
+    const dayIdx = Math.max(40, Math.min(days.length - 3, days.length - cfg.offsetFromEnd));
     const stepDate = days[dayIdx];
-    const snapDate = s.mode === 'minute' ? days[Math.max(0, dayIdx - 1)] : stepDate;
+    const snapDate = cfg.mode === 'minute' ? days[Math.max(0, dayIdx - 1)] : stepDate;
     const snap = store.sentimentByDate.get(snapDate) ?? null;
-    const stock = store.stockByCode.get(s.code);
-    const entry: JournalEntry = {
-      id: idx + 1,
-      createdAt: `${stepDate}T09:00:00Z`,
-      quizId: s.mode === 'free' ? undefined : `seed-${idx + 1}`,
-      mode: s.mode,
-      code: s.code,
-      name: stock?.name ?? s.code,
+    const stock = store.stockByCode.get(cfg.code);
+
+    // Compute probe outcome with 'buy' to check sign of next-day return
+    const probe: JournalEntry = {
+      id: nextId,
+      createdAt: `${cfg.createdDate}T11:30:00Z`,
+      quizId: cfg.mode === 'free' ? undefined : `seed-${nextId}`,
+      mode: cfg.mode,
+      code: cfg.code,
+      name: stock?.name ?? cfg.code,
       date: stepDate,
       stepDate,
-      stepTime: s.stepTime,
-      action: s.action,
-      confidence: s.confidence,
-      note: s.note,
+      stepTime: cfg.stepTime,
+      action: cfg.forcedAction ?? 'buy',
+      confidence: cfg.confidence,
+      note: cfg.note,
+      pool: cfg.pool,
+      tags: cfg.tags,
+      sentimentPhase: cfg.sentimentPhase,
+      role: cfg.role,
       sentimentSnapshot: snap,
       outcome: null,
     };
-    entry.outcome = computeJournalOutcome(entry);
-    return entry;
+
+    if (!cfg.forcedAction) {
+      const probeOut = computeJournalOutcome(probe);
+      if (probeOut.available && probeOut.correct !== null && probeOut.correct !== cfg.wantCorrect) {
+        probe.action = probe.action === 'buy' ? 'flat' : 'buy';
+      }
+    }
+    probe.outcome = computeJournalOutcome(probe);
+    entries.push(probe);
+    nextId++;
+  };
+
+  // 1) Stage 3 daily limitup training samples (38 records spanning recent 4 calendar months, with 22 in repair×limitup advantage combo!)
+  const now = new Date();
+  const months: string[] = [];
+  for (let mOff = 3; mOff >= 0; mOff--) {
+    const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - mOff, 1));
+    months.push(`${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  const stage3Notes: Record<SentimentPhase, string> = {
+    ice: '情绪：冰点末端跌停收窄\n地位：试错活口龙头\n判断：量能温和放量，博弈次日修复溢价',
+    repair: '情绪：修复初期昨涨停溢价转正\n地位：前排核心龙头\n判断：换手充分承接强，次日仍有接力溢价',
+    climax: '情绪：高潮加速一致过强\n地位：中位跟风股\n判断：板块一致容易次日分歧兑现，先谨慎观望',
+    ebb: '情绪：退潮期高位跌停增加\n地位：后排补涨\n判断：炸板率升高亏钱效应扩散，回避接力',
+  };
+
+  for (let i = 0; i < 38; i++) {
+    const stock = MOCK_STOCKS[i % 14];
+    const monthIdx = Math.min(3, Math.floor((i / 38) * 4));
+    const createdDay = String(Math.min(24, 2 + ((i * 3) % 21))).padStart(2, '0');
+    const createdDate = `${months[monthIdx]}-${createdDay}`;
+    const isAdvantageCombo = i < 22;
+    const phase: SentimentPhase = isAdvantageCombo
+      ? 'repair'
+      : (['climax', 'ebb', 'ice', 'climax', 'ebb'][i % 5] as SentimentPhase);
+    const role: StockRole = isAdvantageCombo
+      ? i % 3 === 0
+        ? 'follower'
+        : 'leader'
+      : (['follower', 'laggard', 'follower', 'unknown', 'leader'][i % 5] as StockRole);
+    const confidence = isAdvantageCombo
+      ? i % 4 === 0
+        ? 5
+        : i % 3 === 0
+        ? 3
+        : 4
+      : ([1, 2, 2, 3, 4, 1, 2][i % 7]);
+
+    // Clean calibrated win rates: High (4-5) ~74%, Mid (3) ~55%, Low (1-2) ~35%
+    const targetWinProb =
+      confidence >= 4
+        ? isAdvantageCombo
+          ? 0.78
+          : 0.68
+        : confidence === 3
+        ? 0.55
+        : 0.34;
+    const wantCorrect = rng() < targetWinProb;
+
+    pushSeed({
+      code: stock.code,
+      mode: 'daily',
+      offsetFromEnd: 12 + i * 3,
+      createdDate,
+      confidence,
+      wantCorrect,
+      pool: 'limitup',
+      tags: ['stage3'],
+      sentimentPhase: phase,
+      role,
+      note: stage3Notes[phase],
+    });
+  }
+
+  // 2) Stage 4 minute blind training samples (26 records: broken & first_board pools)
+  const minuteTimes = ['09:42', '09:56', '10:15', '10:38', '13:18', '13:45', '14:12'];
+  for (let i = 0; i < 26; i++) {
+    const stock = MOCK_STOCKS[(i * 3 + 2) % 16];
+    const monthIdx = Math.min(3, 1 + Math.floor((i / 26) * 3));
+    const createdDay = String(Math.min(27, 4 + ((i * 2) % 22))).padStart(2, '0');
+    const createdDate = `${months[monthIdx]}-${createdDay}`;
+    const pool: QuizPool = i % 2 === 0 ? 'first_board' : 'broken';
+    const phase: SentimentPhase =
+      i % 4 === 0 ? 'repair' : i % 4 === 1 ? 'climax' : i % 4 === 2 ? 'ebb' : 'ice';
+    const role: StockRole =
+      i % 3 === 0 ? 'leader' : i % 3 === 1 ? 'follower' : 'laggard';
+    const confidence = i % 3 === 0 ? 4 : i % 3 === 1 ? 3 : 2;
+    const wantCorrect = rng() < (confidence >= 4 ? 0.68 : phase === 'ebb' ? 0.35 : 0.56);
+
+    pushSeed({
+      code: stock.code,
+      mode: 'minute',
+      offsetFromEnd: 6 + i * 3,
+      createdDate,
+      confidence,
+      wantCorrect,
+      pool,
+      tags: ['stage4'],
+      sentimentPhase: phase,
+      role,
+      stepTime: minuteTimes[i % minuteTimes.length],
+      note:
+        pool === 'broken'
+          ? '炸板后观察均价线承接与回封量能，防止大单持续砸盘'
+          : '首板启动分时放量突破前高，回踩均价线不破尝试低吸/打板',
+    });
+  }
+
+  // 3) Free replay & Stage 2 leader-marking records (3 distinct recent days with role='leader')
+  const freeSamples: Array<{
+    code: string;
+    offset: number;
+    action: JournalAction;
+    confidence: number;
+    phase: SentimentPhase;
+    role: StockRole;
+    note: string;
+  }> = [
+    {
+      code: '601127.SH',
+      offset: 5,
+      action: 'buy',
+      confidence: 5,
+      phase: 'repair',
+      role: 'leader',
+      note: '板块最早封板且连板最高，分时回踩均价线承接强，标为当日主线龙头',
+    },
+    {
+      code: '603019.SH',
+      offset: 4,
+      action: 'buy',
+      confidence: 4,
+      phase: 'repair',
+      role: 'leader',
+      note: '弱转强换手连板，带动算力板块集体走强，确认为龙头',
+    },
+    {
+      code: '300059.SZ',
+      offset: 3,
+      action: 'hold',
+      confidence: 4,
+      phase: 'climax',
+      role: 'leader',
+      note: '大容量趋势中军领涨，继续跟踪分歧承接',
+    },
+    {
+      code: '300308.SZ',
+      offset: 8,
+      action: 'sell',
+      confidence: 4,
+      phase: 'ebb',
+      role: 'follower',
+      note: '冲高遇前高压力且高标转弱，兑现利润',
+    },
+  ];
+  for (const [fIdx, fs] of freeSamples.entries()) {
+    const dayStr = String(Math.min(22, 14 + fIdx * 2)).padStart(2, '0');
+    pushSeed({
+      code: fs.code,
+      mode: 'free',
+      offsetFromEnd: fs.offset,
+      createdDate: `${months[3]}-${dayStr}`,
+      confidence: fs.confidence,
+      wantCorrect: true,
+      sentimentPhase: fs.phase,
+      role: fs.role,
+      note: fs.note,
+      forcedAction: fs.action,
+    });
+  }
+
+  return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id);
+}
+
+function seedDefaultCheckins(): PhaseCheckin[] {
+  const store = getStore();
+  const days = store.tradingDays;
+  // Seed 7 recent trading days ending 1 day before the latest trading day so user can immediately check in today!
+  const offsets = [11, 10, 8, 5, 4, 3, 2];
+  const templates: Array<{ phase: SentimentPhase; note: string }> = [
+    { phase: 'ice', note: '涨停偏少、昨涨停溢价转负，短线先空仓观察冰点拐点' },
+    { phase: 'repair', note: '跌停明显减少，昨涨停溢价转正，前排出现连板试错' },
+    { phase: 'repair', note: '赚钱效应延续，炸板率回落，2-3板梯队开始完整' },
+    { phase: 'climax', note: '涨停家数放大且连板高度打开，注意次日分歧兑现' },
+    { phase: 'ebb', note: '高位股炸板率抬升，后排掉队，控制回撤不追高' },
+    { phase: 'ice', note: '连板高度压低，跌停家数抬头，情绪再次回落至冰点' },
+    { phase: 'repair', note: '早盘分歧后承接回流，昨涨停溢价转正，进入温和修复' },
+  ];
+  return offsets.map((off, idx) => {
+    const d = days[Math.max(0, days.length - off)];
+    const t = templates[idx % templates.length];
+    return {
+      date: d,
+      phase: t.phase,
+      note: t.note,
+      createdAt: `${d}T15:35:00Z`,
+    };
   });
+}
+
+function getCheckinsStorage(): PhaseCheckin[] {
+  const existing = readLS<PhaseCheckin[] | null>(LS_CHECKINS, null);
+  if (existing && Array.isArray(existing)) return existing;
+  const seeded = seedDefaultCheckins();
+  writeLS(LS_CHECKINS, seeded);
+  return seeded;
 }
 
 function getJournalStorage(): JournalEntry[] {
@@ -772,7 +1031,7 @@ function makeBucket(items: JournalEntry[]): StatBucket {
     count,
     evaluated,
     correct,
-    accuracy: evaluated > 0 ? correct / evaluated : 0,
+    accuracy: evaluated > 0 ? correct / evaluated : null,
   };
 }
 
@@ -979,6 +1238,52 @@ export const mockApi = {
     return store.sentimentList.filter((d) => (!start || d.date >= start) && (!end || d.date <= end));
   },
 
+  async getSentimentOverview(bucket: OverviewBucket): Promise<SentimentOverviewBucket[]> {
+    const store = getStore();
+    const groups = new Map<string, SentimentDay[]>();
+    for (const d of store.sentimentList) {
+      let key: string;
+      if (bucket === 'month') {
+        key = d.date.slice(0, 7);
+      } else {
+        const dt = new Date(`${d.date}T00:00:00Z`);
+        const dow = dt.getUTCDay() || 7;
+        dt.setUTCDate(dt.getUTCDate() - (dow - 1));
+        key = dt.toISOString().slice(0, 10);
+      }
+      const arr = groups.get(key);
+      if (arr) arr.push(d);
+      else groups.set(key, [d]);
+    }
+    const result: SentimentOverviewBucket[] = [];
+    for (const items of groups.values()) {
+      const n = items.length;
+      if (n === 0) continue;
+      let luSum = 0;
+      let ldSum = 0;
+      let brSum = 0;
+      let mbMax = 0;
+      let ydaySum = 0;
+      for (const it of items) {
+        luSum += it.nLimitUp;
+        ldSum += it.nLimitDown;
+        brSum += it.brokenRate;
+        if (it.maxBoard > mbMax) mbMax = it.maxBoard;
+        ydaySum += it.ydayLimitupRet;
+      }
+      result.push({
+        start: items[0].date,
+        end: items[n - 1].date,
+        nLimitUpAvg: round2(luSum / n),
+        nLimitDownAvg: round2(ldSum / n),
+        brokenRateAvg: Math.round((brSum / n) * 1000) / 1000,
+        maxBoardMax: mbMax,
+        ydayLimitupRetAvg: round2(ydaySum / n),
+      });
+    }
+    return result.sort((a, b) => a.start.localeCompare(b.start));
+  },
+
   async getLadder(date: string): Promise<LadderStock[]> {
     const store = getStore();
     let idx = store.tradingDays.indexOf(date);
@@ -1134,15 +1439,36 @@ export const mockApi = {
     return computeJournalOutcome(entry);
   },
 
-  async journalStats(): Promise<JournalStats> {
-    const list = getJournalStorage();
+  async journalStats(params?: JournalStatsParams): Promise<JournalStats> {
+    let list = getJournalStorage();
+    if (params?.mode) {
+      list = list.filter((e) => e.mode === params.mode);
+    }
+    if (params?.pool) {
+      list = list.filter((e) => e.pool === params.pool);
+    }
+    if (params?.since) {
+      const since = params.since;
+      list = list.filter((e) => e.createdAt.slice(0, since.length) >= since);
+    }
+
     const byMode: Record<string, StatBucket> = {};
     const byAction: Record<string, StatBucket> = {};
     const bySentiment: Record<string, StatBucket> = {};
+    const byConfidence: Record<string, StatBucket> = {};
+    const byPool: Record<string, StatBucket> = {};
+    const byPhase: Record<string, StatBucket> = {};
+    const byRole: Record<string, StatBucket> = {};
+    const byMonth: Record<string, StatBucket> = {};
 
     const modeGroups: Record<string, JournalEntry[]> = {};
     const actionGroups: Record<string, JournalEntry[]> = {};
     const sentGroups: Record<string, JournalEntry[]> = {};
+    const confGroups: Record<string, JournalEntry[]> = {};
+    const poolGroups: Record<string, JournalEntry[]> = {};
+    const phaseGroups: Record<string, JournalEntry[]> = {};
+    const roleGroups: Record<string, JournalEntry[]> = {};
+    const monthGroups: Record<string, JournalEntry[]> = {};
 
     for (const e of list) {
       (modeGroups[e.mode] ??= []).push(e);
@@ -1159,18 +1485,83 @@ export const mockApi = {
           ? 'normal'
           : 'hot';
       (sentGroups[tier] ??= []).push(e);
+
+      const confKey = String(Math.min(5, Math.max(1, Math.round(e.confidence || 3))));
+      (confGroups[confKey] ??= []).push(e);
+
+      if (e.pool) {
+        (poolGroups[e.pool] ??= []).push(e);
+      }
+      if (e.sentimentPhase) {
+        (phaseGroups[e.sentimentPhase] ??= []).push(e);
+      }
+      if (e.role) {
+        (roleGroups[e.role] ??= []).push(e);
+      }
+      const ym = (e.createdAt || e.stepDate || '').slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(ym)) {
+        (monthGroups[ym] ??= []).push(e);
+      }
     }
 
     for (const [k, items] of Object.entries(modeGroups)) byMode[k] = makeBucket(items);
     for (const [k, items] of Object.entries(actionGroups)) byAction[k] = makeBucket(items);
     for (const [k, items] of Object.entries(sentGroups)) bySentiment[k] = makeBucket(items);
+    for (const [k, items] of Object.entries(confGroups)) byConfidence[k] = makeBucket(items);
+    for (const [k, items] of Object.entries(poolGroups)) byPool[k] = makeBucket(items);
+    for (const [k, items] of Object.entries(phaseGroups)) byPhase[k] = makeBucket(items);
+    for (const [k, items] of Object.entries(roleGroups)) byRole[k] = makeBucket(items);
+    for (const [k, items] of Object.entries(monthGroups).sort(([a], [b]) => a.localeCompare(b))) {
+      byMonth[k] = makeBucket(items);
+    }
 
     return {
       total: makeBucket(list),
       byMode,
       byAction,
       bySentiment,
+      byConfidence,
+      byPool,
+      byPhase,
+      byRole,
+      byMonth,
     };
+  },
+
+  async trainingGet(): Promise<TrainingData> {
+    const saved = readLS<TrainingData | null>(LS_TRAINING, null);
+    if (saved && typeof saved === 'object') return saved;
+    return {};
+  },
+
+  async trainingSet(data: TrainingData): Promise<{ ok: boolean }> {
+    writeLS(LS_TRAINING, data ?? {});
+    return { ok: true };
+  },
+
+  async phaseCheckin(params: {
+    date: string;
+    phase: SentimentPhase;
+    note: string;
+  }): Promise<{ ok: boolean }> {
+    const list = getCheckinsStorage();
+    const filtered = list.filter((c) => c.date !== params.date);
+    const next: PhaseCheckin = {
+      date: params.date,
+      phase: params.phase,
+      note: params.note.trim(),
+      createdAt: new Date().toISOString(),
+    };
+    const merged = [...filtered, next].sort((a, b) => a.date.localeCompare(b.date));
+    writeLS(LS_CHECKINS, merged);
+    return { ok: true };
+  },
+
+  async phaseCheckins(params?: { start?: string; end?: string }): Promise<PhaseCheckin[]> {
+    const list = getCheckinsStorage();
+    return list
+      .filter((c) => (!params?.start || c.date >= params.start) && (!params?.end || c.date <= params.end))
+      .sort((a, b) => a.date.localeCompare(b.date));
   },
 
   async journalDelete(id: number): Promise<{ ok: boolean }> {

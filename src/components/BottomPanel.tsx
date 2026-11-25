@@ -67,7 +67,7 @@ function StatGroupCard({
         </div>
       ) : (
         rows.map(([key, b]) => {
-          const pct = b.accuracy * 100;
+          const pct = (b.accuracy ?? 0) * 100;
           const fillCls = pct >= 58 ? 'good' : pct >= 45 ? 'mid' : 'low';
           return (
             <div key={key} class="bar-row">
@@ -125,7 +125,7 @@ export function BottomPanel({
     return true;
   });
 
-  const totalAcc = stats ? stats.total.accuracy * 100 : 0;
+  const totalAcc = stats ? (stats.total.accuracy ?? 0) * 100 : 0;
 
   return (
     <>

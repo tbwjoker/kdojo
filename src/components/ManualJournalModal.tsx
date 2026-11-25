@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Calendar, Loader2, PenLine, X } from 'lucide-preact';
 import { backend } from '../api/backend';
-import type { JournalAction } from '../api/types';
+import type { JournalAction, SentimentPhase, StockRole } from '../api/types';
+import { PHASE_LABELS, PHASE_ORDER, ROLE_LABELS, ROLE_ORDER } from '../utils/format';
 
 interface ManualJournalModalProps {
   open: boolean;
@@ -10,6 +11,8 @@ interface ManualJournalModalProps {
   date: string;
   stepTime?: string;
   isReplay: boolean;
+  initialPhase?: SentimentPhase;
+  initialRole?: StockRole;
   onSaved: () => void;
   onError: (msg: string) => void;
   onClose: () => void;
@@ -41,12 +44,16 @@ export function ManualJournalModal({
   date,
   stepTime,
   isReplay,
+  initialPhase,
+  initialRole,
   onSaved,
   onError,
   onClose,
 }: ManualJournalModalProps) {
   const [action, setAction] = useState<JournalAction>('buy');
   const [confidence, setConfidence] = useState<number>(3);
+  const [sentimentPhase, setSentimentPhase] = useState<SentimentPhase | undefined>(undefined);
+  const [role, setRole] = useState<StockRole | undefined>(undefined);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
   const noteRef = useRef<HTMLTextAreaElement>(null);
@@ -55,11 +62,13 @@ export function ManualJournalModal({
     if (open) {
       setAction('buy');
       setConfidence(3);
+      setSentimentPhase(initialPhase);
+      setRole(initialRole);
       setNote('');
       setSaving(false);
       window.setTimeout(() => noteRef.current?.focus(), 20);
     }
-  }, [open]);
+  }, [open, initialPhase, initialRole]);
 
   if (!open) return null;
 
@@ -78,6 +87,8 @@ export function ManualJournalModal({
         action,
         confidence,
         note: note.trim(),
+        sentimentPhase,
+        role,
       });
       onSaved();
       onClose();
@@ -92,7 +103,7 @@ export function ManualJournalModal({
     <div class="modal-backdrop" onClick={onClose}>
       <div
         class="modal-box"
-        style={{ maxWidth: '480px' }}
+        style={{ maxWidth: '500px' }}
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -153,6 +164,45 @@ export function ManualJournalModal({
                   {opt.label}
                 </button>
               ))}
+            </div>
+          </div>
+
+          {/* Optional quick tags: Sentiment Phase & Stock Role */}
+          <div class="quick-tags-grid">
+            <div>
+              <div class="kv-label" style={{ marginBottom: '6px' }}>
+                情绪阶段 <span class="text-muted" style={{ fontWeight: 400 }}>（可选）</span>
+              </div>
+              <div class="tag-pill-row">
+                {PHASE_ORDER.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    class={`tag-pill phase-${p} ${sentimentPhase === p ? 'active' : ''}`}
+                    onClick={() => setSentimentPhase((cur) => (cur === p ? undefined : p))}
+                  >
+                    {PHASE_LABELS[p]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div class="kv-label" style={{ marginBottom: '6px' }}>
+                个股地位 <span class="text-muted" style={{ fontWeight: 400 }}>（可选）</span>
+              </div>
+              <div class="tag-pill-row">
+                {ROLE_ORDER.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    class={`tag-pill role-${r} ${role === r ? 'active' : ''}`}
+                    onClick={() => setRole((cur) => (cur === r ? undefined : r))}
+                  >
+                    {ROLE_LABELS[r]}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 

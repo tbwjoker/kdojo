@@ -106,6 +106,16 @@ export function TopToolbar({
         <button
           type="button"
           role="tab"
+          aria-selected={view === 'training'}
+          class={`seg-btn ${view === 'training' ? 'active' : ''}`}
+          data-testid="nav-training"
+          onClick={() => onChangeView('training')}
+        >
+          训练
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={view === 'stats'}
           class={`seg-btn ${view === 'stats' ? 'active' : ''}`}
           onClick={() => onChangeView('stats')}
