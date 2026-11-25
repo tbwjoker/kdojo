@@ -237,6 +237,7 @@ export function TopToolbar({
             class="tb-select"
             aria-label="复权方式"
             value={activePane.adjust}
+            disabled={isBlindActive}
             onChange={(e) => onChangeAdjust((e.target as HTMLSelectElement).value as AdjustMode)}
             {...tip('复权方式（前复权以区间末日为基准，回放无未来泄露）')}
           >

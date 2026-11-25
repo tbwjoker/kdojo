@@ -48,6 +48,7 @@ pub fn run() {
             coach_history,
             get_trading_days,
             random_quiz,
+            pool_baseline,
             journal_add,
             journal_list,
             journal_outcome,

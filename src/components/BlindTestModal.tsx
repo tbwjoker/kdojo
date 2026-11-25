@@ -7,6 +7,7 @@ import {
   Check,
   ClipboardList,
   EyeOff,
+  Info,
   Loader2,
   Play,
   RotateCcw,
@@ -14,18 +15,32 @@ import {
   X,
 } from 'lucide-preact';
 import { backend } from '../api/backend';
-import type { LadderStock, MetaInfo, QuizMode, QuizPool } from '../api/types';
+import type { LadderStock, MetaInfo, PoolBaseline, QuizMode, QuizPool } from '../api/types';
 import type { BlindSession } from '../state/types';
 import {
   ACTION_LABELS,
+  DAILY_POOLS,
+  DEFAULT_THRESHOLD_PCT,
+  MINUTE_POOLS,
   POOL_LABELS,
   actionBadgeClass,
   formatPct,
+  formatPoolLabel,
+  formatRatioPct,
+  formatScoringDiffNote,
+  formatThresholdRule,
   pctColorClass,
 } from '../utils/format';
 import { getAccountSummary } from '../utils/simAccount';
 import { CoachReviewSection } from './CoachReviewBox';
 import { EmptyState, ToggleSwitch } from './UiPrimitives';
+
+const POOL_DESC_HINT: Partial<Record<QuizPool, string>> = {
+  all: '无筛选偏置，计入「真实水平」综合评估',
+  surge5: '起始光标停在盘中首次 +5% 那一分钟',
+  relay: '昨日涨停，09:30 开盘起盲测',
+  relay_surge: '昨日涨停且盘中首次 +5% 时切入',
+};
 
 interface BlindLaunchModalProps {
   open: boolean;
@@ -55,14 +70,55 @@ export function BlindLaunchModal({
   const [end, setEnd] = useState('');
   const [maxSteps, setMaxSteps] = useState(20);
   const [hideThemes, setHideThemes] = useState(false);
+  const [baselines, setBaselines] = useState<Record<string, PoolBaseline | null>>({});
+
+  const activePools: readonly QuizPool[] = mode === 'daily' ? DAILY_POOLS : MINUTE_POOLS;
+
+  const handleModeChange = (nextMode: QuizMode) => {
+    setMode(nextMode);
+    const allowed: readonly QuizPool[] = nextMode === 'daily' ? DAILY_POOLS : MINUTE_POOLS;
+    if (!allowed.includes(pool)) {
+      setPool('all');
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const poolsToFetch = activePools.filter((p) => !(`${mode}:${p}` in baselines));
+    if (poolsToFetch.length === 0) return;
+
+    let alive = true;
+    Promise.all(
+      poolsToFetch.map(async (p) => {
+        try {
+          const res = await backend.poolBaseline(mode, p);
+          return [`${mode}:${p}`, res] as const;
+        } catch {
+          return [`${mode}:${p}`, null] as const;
+        }
+      })
+    ).then((pairs) => {
+      if (!alive) return;
+      setBaselines((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of pairs) next[k] = v;
+        return next;
+      });
+    });
+
+    return () => {
+      alive = false;
+    };
+  }, [open, mode, activePools, baselines]);
 
   if (!open) return null;
 
   const defaultRange = mode === 'minute' ? meta?.minuteRange ?? meta?.dailyRange : meta?.dailyRange;
+  const selectedBaseline = baselines[`${mode}:${pool}`] ?? null;
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal-box" onClick={(e) => e.stopPropagation()}>
+      <div class="modal-box wide" onClick={(e) => e.stopPropagation()} data-testid="blind-launch-modal">
         <div class="modal-header">
           <h3>
             <EyeOff size={15} strokeWidth={1.8} class="text-accent" />
@@ -76,7 +132,7 @@ export function BlindLaunchModal({
         <div class="modal-body">
           <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
             随机抽取历史行情切片，严格屏蔽代码、名称与真实日期（坐标轴以{' '}
-            <span class="mono text-primary">T-n</span> 标注），结束后揭晓标的并统计胜率与模拟收益。
+            <span class="mono text-primary">T-n</span> 标注）。{formatThresholdRule(DEFAULT_THRESHOLD_PCT)}，结束后揭晓标的并统计方向判断正确率与基准对比。
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -87,8 +143,9 @@ export function BlindLaunchModal({
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
                 <button
                   type="button"
+                  data-testid="blind-mode-daily"
                   class={`choice-card ${mode === 'daily' ? 'active' : ''}`}
-                  onClick={() => setMode('daily')}
+                  onClick={() => handleModeChange('daily')}
                 >
                   <span class="choice-card-ic">
                     <CandlestickChart size={15} strokeWidth={1.8} />
@@ -100,41 +157,92 @@ export function BlindLaunchModal({
                 </button>
                 <button
                   type="button"
+                  data-testid="blind-mode-minute"
                   class={`choice-card ${mode === 'minute' ? 'active' : ''}`}
-                  onClick={() => setMode('minute')}
+                  onClick={() => handleModeChange('minute')}
                 >
                   <span class="choice-card-ic">
                     <Activity size={15} strokeWidth={1.8} />
                   </span>
                   <div>
                     <div class="choice-card-title">分时盲测</div>
-                    <div class="choice-card-desc">盘口承接、打板与低吸节奏</div>
+                    <div class="choice-card-desc">盘口承接、冲高辨别与接力节奏</div>
                   </div>
                 </button>
               </div>
               {mode === 'minute' && (
                 <div class="text-muted" style={{ fontSize: '11px', marginTop: '6px' }}>
-                  分时盲测期间，右侧情绪面板严格仅展示昨日市场情绪，避免泄露当日收盘结果。
+                  分时题池仅使用出题时刻已知信息（无当日收盘结果泄漏）；期间右侧情绪面板严格仅展示昨日市场情绪。
                 </div>
               )}
             </div>
 
             <div>
-              <div class="kv-label" style={{ marginBottom: '6px' }}>
-                出题标的池
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px', gap: '8px' }}>
+                <div class="kv-label" style={{ marginBottom: 0 }}>
+                  出题标的池与天然基准
+                </div>
+                {mode === 'minute' && (
+                  <span class="text-muted" style={{ fontSize: '10.5px' }}>
+                    分时基准为近似口径（次日开盘相对当日收盘）
+                  </span>
+                )}
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                {(Object.keys(POOL_LABELS) as QuizPool[]).map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    class={`btn btn-sm ${pool === p ? 'btn-active' : ''}`}
-                    onClick={() => setPool(p)}
-                  >
-                    {POOL_LABELS[p]}
-                  </button>
-                ))}
+
+              <div class="pool-option-grid">
+                {activePools.map((p) => {
+                  const bKey = `${mode}:${p}`;
+                  const hasFetched = bKey in baselines;
+                  const b = baselines[bKey];
+                  const isActive = pool === p;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      data-testid={`blind-pool-${p}`}
+                      class={`pool-option-btn ${isActive ? 'active' : ''}`}
+                      onClick={() => setPool(p)}
+                    >
+                      <div class="pool-option-top">
+                        <span class="pool-option-name">{POOL_LABELS[p]}</span>
+                        <span
+                          class="pool-baseline-pill num"
+                          data-testid={`blind-pool-baseline-${p}`}
+                        >
+                          {!hasFetched
+                            ? '计算基准...'
+                            : b && b.samples > 0 && b.upRate !== null
+                            ? `次日上涨率 ${formatRatioPct(b.upRate, 1)}`
+                            : '暂无基准'}
+                        </span>
+                      </div>
+                      {(POOL_DESC_HINT[p] || (b && b.samples > 0 && b.baseline !== null)) && (
+                        <div class="pool-option-sub num">
+                          {POOL_DESC_HINT[p] && <span>{POOL_DESC_HINT[p]}</span>}
+                          {b && b.samples > 0 && b.baseline !== null && (
+                            <span class="text-muted">
+                              {POOL_DESC_HINT[p] ? ' · ' : ''}无脑基准 {formatRatioPct(b.baseline, 1)}（{b.samples.toLocaleString()}样本）
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
+
+              {selectedBaseline && selectedBaseline.samples > 0 && selectedBaseline.upRate !== null && (
+                <div class="info-callout" style={{ marginTop: '8px' }} data-testid="blind-selected-baseline-info">
+                  <Info size={13} strokeWidth={1.9} style={{ flexShrink: 0 }} />
+                  <span class="num">
+                    <strong>{POOL_LABELS[pool]}</strong>：该题池次日上涨率{' '}
+                    <b>{formatRatioPct(selectedBaseline.upRate, 1)}</b>（收益 &gt; +0.5%），无脑策略基准{' '}
+                    <b>{formatRatioPct(selectedBaseline.baseline, 1)}</b>（全市场历史{' '}
+                    {selectedBaseline.samples.toLocaleString()} 样本
+                    {mode === 'minute' ? '，分时按次日开盘相对当日收盘近似' : ''}）。
+                  </span>
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
@@ -210,6 +318,7 @@ export function BlindLaunchModal({
           <button
             type="button"
             class="btn btn-primary"
+            data-testid="blind-start-submit-btn"
             disabled={loading}
             onClick={() =>
               onStart({
@@ -266,7 +375,7 @@ export function BlindRevealModal({
     let alive = true;
     setRevealedStock(null);
     backend
-      .getLadder(blind.anchorDate, true, asOf)
+      .getLadder(blind.anchorDate, true, blind.revealed ? undefined : asOf)
       .then((list) => {
         if (!alive) return;
         const hit = list.find((s) => s.code === blind.code) ?? null;
@@ -292,7 +401,7 @@ export function BlindRevealModal({
 
   const judged = blind.records.filter((r) => r.action !== 'skip' && r.correct !== null);
   const correctCnt = judged.filter((r) => r.correct === true).length;
-  const winRate = judged.length > 0 ? (correctCnt / judged.length) * 100 : 0;
+  const accRate = judged.length > 0 ? (correctCnt / judged.length) * 100 : 0;
 
   let stratEq = 1;
   let holdEq = 1;
@@ -324,9 +433,10 @@ export function BlindRevealModal({
               </span>
             </h3>
             <div class="text-muted num" style={{ fontSize: '11.5px', marginTop: '2px' }}>
-              {blind.mode === 'daily' ? '日线盲测' : '分时盲测'} · 起点 {blind.anchorDate} → 当前{' '}
-              {blind.cursorDate}
-              {blind.cursorTime ? ` ${blind.cursorTime}` : ''} · 标的池「{POOL_LABELS[blind.pool]}」
+              {blind.mode === 'daily' ? '日线盲测' : '分时盲测'} · 起点 {blind.anchorDate}
+              {blind.startTime ? ` ${blind.startTime}` : ''} → 当前 {blind.cursorDate}
+              {blind.cursorTime ? ` ${blind.cursorTime}` : ''} · 标的池「
+              {formatPoolLabel(blind.pool, { short: true, mode: blind.mode })}」
             </div>
           </div>
           <button type="button" class="btn btn-sm btn-ghost btn-icon-sm" onClick={onClose} aria-label="关闭">
@@ -398,9 +508,9 @@ export function BlindRevealModal({
 
           <div class="kpi-row">
             <div class="kpi-box">
-              <div class="lbl">本局判断胜率</div>
-              <div class={`val ${winRate >= 50 ? 'text-up' : 'text-down'}`}>
-                {judged.length > 0 ? `${winRate.toFixed(1)}%` : '--'}
+              <div class="lbl">本局方向判断正确率</div>
+              <div class={`val ${accRate >= 50 ? 'text-up' : 'text-down'}`}>
+                {judged.length > 0 ? `${accRate.toFixed(1)}%` : '--'}
               </div>
               <div class="sub num">
                 正确 {correctCnt} / 已评 {judged.length} 次
@@ -424,6 +534,22 @@ export function BlindRevealModal({
                 {summary.unrealizedPnl.toFixed(0)}
               </div>
             </div>
+          </div>
+
+          <div class="rule-callout" data-testid="blind-reveal-rule">
+            <Info size={13} strokeWidth={1.9} style={{ flexShrink: 0 }} />
+            <span>
+              <strong>判定规则：</strong>
+              {formatThresholdRule(
+                blind.records.find((r) => typeof r.thresholdPct === 'number')?.thresholdPct ??
+                  DEFAULT_THRESHOLD_PCT
+              )}
+              ；看空/观望在 ≤ +{blind.records.find((r) => typeof r.thresholdPct === 'number')?.thresholdPct ?? DEFAULT_THRESHOLD_PCT}% 时算对（
+              {blind.mode === 'minute'
+                ? '分时按次日开盘相对下分钟开盘收益比较'
+                : '日线按次日收盘相对当日收盘收益比较'}
+              ）。
+            </span>
           </div>
 
           {blind.records.length > 0 ? (
@@ -461,19 +587,34 @@ export function BlindRevealModal({
                       <td class={`td-right ${pctColorClass(r.nextOpenRet)}`}>{formatPct(r.nextOpenRet)}</td>
                       <td class={`td-right ${pctColorClass(r.nextCloseRet)}`}>{formatPct(r.nextCloseRet)}</td>
                       <td>
-                        {r.correct === true ? (
-                          <span class="badge badge-up">
-                            <Check size={10} strokeWidth={2.4} />
-                            正确
-                          </span>
-                        ) : r.correct === false ? (
-                          <span class="badge badge-down">
-                            <X size={10} strokeWidth={2.4} />
-                            错误
-                          </span>
-                        ) : (
-                          <span class="text-muted">--</span>
-                        )}
+                        {(() => {
+                          const diffNote = formatScoringDiffNote(r);
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
+                              {r.correct === true ? (
+                                <span class="badge badge-up">
+                                  <Check size={10} strokeWidth={2.4} />
+                                  正确
+                                </span>
+                              ) : r.correct === false ? (
+                                <span class="badge badge-down">
+                                  <X size={10} strokeWidth={2.4} />
+                                  错误
+                                </span>
+                              ) : (
+                                <span class="text-muted">--</span>
+                              )}
+                              {diffNote && (
+                                <span
+                                  class="scoring-diff-note"
+                                  data-testid="blind-record-scoring-diff"
+                                >
+                                  {diffNote}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td class="td-note text-muted">{r.note || '--'}</td>
                     </tr>

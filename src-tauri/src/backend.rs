@@ -1,5 +1,6 @@
 use crate::engine::{
-    Engine, Result, checked_limit, data_error, valid_code, valid_phase, valid_pool,
+    Engine, Result, checked_limit, data_error, legacy_minute_pool, valid_code, valid_phase,
+    valid_pool,
 };
 use crate::local::LocalDb;
 use crate::model::*;
@@ -170,6 +171,8 @@ impl Backend {
                 next_date: Some(stored.entry.step_date.clone()),
                 next_close_ret: Some(news.actual_pct),
                 correct: Some(news.direction_correct),
+                legacy_correct: Some(news.direction_correct),
+                threshold_pct: None,
                 ..Outcome::unavailable()
             });
         }
@@ -201,6 +204,13 @@ impl Backend {
                     && since.is_none_or(|since| created.as_str() >= since)
             })
             .collect();
+        self.stats_for_entries(&entries)
+    }
+
+    pub(crate) fn stats_for_entries(
+        &mut self,
+        entries: &[(i64, String, StoredEntry)],
+    ) -> Result<Stats> {
         let mut stats = Stats {
             by_confidence: (1..=5)
                 .map(|confidence| (confidence.to_string(), Counts::default()))
@@ -212,27 +222,55 @@ impl Backend {
             return Ok(stats);
         }
         for (_, created, stored) in entries {
-            let outcome = self.stored_outcome(&stored)?;
+            let outcome = self.stored_outcome(stored)?;
+            let action = stored.entry.action.as_str();
+            let mode = stored.entry.mode.as_str();
+            let legacy =
+                mode == "minute" && stored.entry.pool.as_deref().is_some_and(legacy_minute_pool);
+            if matches!(mode, "daily" | "minute") && !legacy {
+                if stored.entry.pool.as_deref() == Some("all") {
+                    stats.assessment.comprehensive.add(&outcome, action, mode);
+                } else {
+                    stats.assessment.special.add(&outcome, action, mode);
+                }
+            }
             stats
                 .by_confidence
                 .entry(stored.entry.confidence.to_string())
                 .or_default()
-                .add(&outcome);
-            if let Some(pool) = stored.entry.pool {
-                stats.by_pool.entry(pool).or_default().add(&outcome);
+                .add(&outcome, action, mode);
+            if let Some(pool) = &stored.entry.pool {
+                let label = if legacy {
+                    format!("{pool} · 旧题池（含结果信息）")
+                } else {
+                    pool.clone()
+                };
+                stats
+                    .by_pool
+                    .entry(label)
+                    .or_default()
+                    .add(&outcome, action, mode);
             }
-            if let Some(phase) = stored.entry.sentiment_phase {
-                stats.by_phase.entry(phase).or_default().add(&outcome);
+            if let Some(phase) = &stored.entry.sentiment_phase {
+                stats
+                    .by_phase
+                    .entry(phase.clone())
+                    .or_default()
+                    .add(&outcome, action, mode);
             }
-            if let Some(role) = stored.entry.role {
-                stats.by_role.entry(role).or_default().add(&outcome);
+            if let Some(role) = &stored.entry.role {
+                stats
+                    .by_role
+                    .entry(role.clone())
+                    .or_default()
+                    .add(&outcome, action, mode);
             }
             let month = created.get(..7).ok_or("日志创建时间无效")?;
             stats
                 .by_month
                 .entry(month.into())
                 .or_default()
-                .add(&outcome);
+                .add(&outcome, action, mode);
             let broken = stored
                 .sentiment_snapshot
                 .as_ref()
@@ -243,22 +281,22 @@ impl Backend {
                 Some(rate) if rate < 0.4 => "炸板率20%-40%",
                 _ => "炸板率≥40%",
             };
-            stats.total.add(&outcome);
+            stats.total.add(&outcome, action, mode);
             stats
                 .by_mode
-                .entry(stored.entry.mode)
+                .entry(stored.entry.mode.clone())
                 .or_default()
-                .add(&outcome);
+                .add(&outcome, action, mode);
             stats
                 .by_action
-                .entry(stored.entry.action)
+                .entry(stored.entry.action.clone())
                 .or_default()
-                .add(&outcome);
+                .add(&outcome, action, mode);
             stats
                 .by_sentiment
                 .entry(bucket.into())
                 .or_default()
-                .add(&outcome);
+                .add(&outcome, action, mode);
         }
         stats.calibrate();
         Ok(stats)

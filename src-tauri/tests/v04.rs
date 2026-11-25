@@ -1,5 +1,5 @@
 //! v0.4：题材、新闻辨析、校准、错题本、AI 教练。
-//! 用 data/fetch/out 的样本 parquet 构造临时 store（tempfile 自动清理），不碰真实 store。
+//! 用合成行情、题材和新闻构造临时 store，tempfile 自动清理。
 
 use duckdb::Connection;
 use kdojo_lib::backend::Backend;
@@ -9,14 +9,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tempfile::TempDir;
-
-const SAMPLES: &str = "/Users/tbwjoker/Projects/Finance/data/fetch/out";
-
-fn sample(name: &str) -> PathBuf {
-    Path::new(SAMPLES).join(name)
-}
 
 fn copy(connection: &Connection, query: &str, path: &Path) {
     connection
@@ -33,14 +27,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(with_extras: bool) -> Option<Self> {
-        if with_extras
-            && !(sample("xgb_limitup.parquet").is_file()
-                && sample("cls_telegraph.parquet").is_file())
-        {
-            eprintln!("样本数据不存在，跳过");
-            return None;
-        }
+    fn new(with_extras: bool) -> Self {
         let store = tempfile::tempdir().unwrap();
         let root = store.path();
         for directory in ["daily", "daily_flags", "minute/2019-02", "extras"] {
@@ -104,25 +91,43 @@ impl Fixture {
             &root.join("minute/2019-02/000063.SZ.parquet"),
         );
         if with_extras {
-            let xgb = sample("xgb_limitup.parquet");
+            connection.execute_batch(r#"
+                CREATE TABLE synthetic_themes AS SELECT * FROM (VALUES
+                    (DATE '2019-01-14','000001.SZ','平安银行',TIMESTAMPTZ '2019-01-14 01:45:00+00',1,'合成测试：金融题材','[{"name":"金融","reason":"合成测试因素"}]','ok'),
+                    (DATE '2019-01-15','000410.SZ','沈阳机床',TIMESTAMPTZ '2019-01-15 01:35:00+00',3,'合成测试：沈阳企业自动化项目','[{"name":"工业互联网","reason":"合成测试项目"}]','ok'),
+                    (DATE '2019-01-15','000555.SZ','神州信息',TIMESTAMPTZ '2019-01-15 01:40:00+00',2,'合成测试：数字化项目','[{"name":"工业互联网","reason":"合成测试项目"}]','ok'),
+                    (DATE '2019-01-15','000001.SZ','平安银行',TIMESTAMPTZ '2019-01-15 01:50:00+00',2,'合成测试：金融信息化','[{"name":"工业互联网","reason":"合成测试项目"},{"name":"金融","reason":"合成测试因素"}]','ok'),
+                    (DATE '2019-01-15','000063.SZ','中兴通讯',TIMESTAMPTZ '2019-01-15 02:00:00+00',1,'合成测试：设备项目','[{"name":"工业互联网","reason":"合成测试项目"}]','ok'),
+                    (DATE '2019-02-25','000063.SZ','中兴通讯',TIMESTAMPTZ '2019-02-25 01:35:00+00',1,'5G 商用预期','[{"name":"通信设备","reason":"合成测试催化"}]','ok')
+                ) synthetic(date,code,name,first_limit_time,board,stock_reason,plates,status);
+                CREATE TABLE synthetic_news AS SELECT
+                    (9007199254741000+item_index)::BIGINT AS id,
+                    CAST('2019-02-25 01:'||lpad(item_index::VARCHAR,2,'0')||':00+00' AS TIMESTAMPTZ) AS ctime,
+                    CASE item_index WHEN 0 THEN '合成新闻：中兴通讯测试催化 A'
+                        WHEN 1 THEN '合成新闻：通信设备测试催化 B'
+                        ELSE '合成新闻：其他行业样本 '||item_index END AS title,
+                    repeat('合成测试文本，仅用于验证程序。',40) AS content,
+                    'B' AS level,
+                    CASE WHEN item_index IN (0,2) THEN 'sz000063' ELSE '' END AS stock,
+                    DATE '2019-02-25' AS window_date,
+                    [DATE '2019-02-25'] AS window_dates
+                    FROM range(34) generated(item_index);
+            "#).unwrap();
             copy(
                 &connection,
-                &format!("SELECT * FROM read_parquet('{}') UNION ALL BY NAME SELECT DATE '2019-02-25' AS date,'000063.SZ' AS code,'中兴通讯' AS name,
-                    TIMESTAMPTZ '2019-02-25 01:35:00+00' AS first_limit_time,TIMESTAMPTZ '2019-02-25 01:35:00+00' AS last_limit_time,1::BIGINT AS board,
-                    10.0::DOUBLE AS change_pct,'5G 商用预期' AS stock_reason,'[{{\"id\":1,\"name\":\"通信设备\",\"reason\":\"MWC 大会召开\"}}]' AS plates,'ok' AS status",
-                    xgb.display()),
+                "SELECT * FROM synthetic_themes ORDER BY date,code",
                 &root.join("extras/xgb_limitup.parquet"),
             );
-            std::fs::copy(
-                sample("cls_telegraph.parquet"),
-                root.join("extras/cls_telegraph.parquet"),
-            )
-            .unwrap();
+            copy(
+                &connection,
+                "SELECT * FROM synthetic_news ORDER BY ctime,id",
+                &root.join("extras/cls_telegraph.parquet"),
+            );
         }
-        Some(Self {
+        Self {
             store,
             app: tempfile::tempdir().unwrap(),
-        })
+        }
     }
 
     fn backend(&self) -> Backend {
@@ -135,13 +140,12 @@ impl Fixture {
     }
 }
 
-/// 从样本直接读出新闻全文与财联社股票标签，用于独立核对相关/干扰划分。
-fn sample_news() -> HashMap<i64, (String, String)> {
+fn sample_news(fixture: &Fixture) -> HashMap<i64, (String, String)> {
     let connection = Connection::open_in_memory().unwrap();
     let mut statement = connection
         .prepare(&format!(
             "SELECT id,coalesce(title,'')||'\n'||coalesce(content,''),coalesce(stock,'') FROM read_parquet('{}')",
-            sample("cls_telegraph.parquet").display()
+            fixture.store.path().join("extras/cls_telegraph.parquet").display()
         ))
         .unwrap();
     statement
@@ -165,7 +169,7 @@ fn id(value: &Value) -> i64 {
 
 #[test]
 fn missing_extras_keep_old_behaviour() {
-    let fixture = Fixture::new(false).unwrap();
+    let fixture = Fixture::new(false);
     let mut backend = fixture.backend();
     let engine = backend.engine().unwrap();
     let meta = to_json(&engine.meta());
@@ -200,9 +204,7 @@ fn missing_extras_keep_old_behaviour() {
 
 #[test]
 fn themes_and_ladder_respect_close_visibility() {
-    let Some(fixture) = Fixture::new(true) else {
-        return;
-    };
+    let fixture = Fixture::new(true);
     let mut backend = fixture.backend();
     let engine = backend.engine().unwrap();
     let meta = to_json(&engine.meta());
@@ -243,13 +245,7 @@ fn themes_and_ladder_respect_close_visibility() {
             .ladder_visible("2019-01-15", true, Some("2019-01-15 14:59:59"))
             .unwrap(),
     );
-    assert!(
-        intraday
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row.get("plates").is_none() && row.get("reason").is_none())
-    );
+    assert!(intraday.as_array().unwrap().is_empty());
     let after = to_json(
         &engine
             .ladder_visible("2019-01-15", true, Some("2019-01-15 15:00:00"))
@@ -302,25 +298,14 @@ fn themes_and_ladder_respect_close_visibility() {
         .iter()
         .find(|leader| leader["code"] == "000410.SZ")
         .unwrap();
-    let expected: String = Connection::open_in_memory()
-        .unwrap()
-        .query_row(
-            &format!(
-                "SELECT strftime(make_timestamp((epoch_ms(first_limit_time)+28800000)*1000),'%H:%M:%S') FROM read_parquet('{}') WHERE date='2019-01-15' AND code='000410.SZ'",
-                sample("xgb_limitup.parquet").display()
-            ),
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(first["firstLimitTime"], expected.as_str());
+    assert_eq!(first["firstLimitTime"], "09:35:00");
+    assert_eq!(industry["count"], 4);
+    assert_eq!(industry["leaders"].as_array().unwrap().len(), 3);
 }
 
 #[test]
 fn news_only_up_to_end_in_reverse_order_with_query() {
-    let Some(fixture) = Fixture::new(true) else {
-        return;
-    };
+    let fixture = Fixture::new(true);
     let mut backend = fixture.backend();
     let engine = backend.engine().unwrap();
     let all = engine
@@ -331,7 +316,7 @@ fn news_only_up_to_end_in_reverse_order_with_query() {
             None,
         )
         .unwrap();
-    assert_eq!(all.len(), sample_news().len());
+    assert_eq!(all.len(), sample_news(&fixture).len());
     let items = engine
         .news("2019-02-25 09:00:00", "2019-02-25 09:30:00", None, None)
         .unwrap();
@@ -382,11 +367,9 @@ fn news_only_up_to_end_in_reverse_order_with_query() {
 
 #[test]
 fn news_quiz_partition_answer_journal_and_stats() {
-    let Some(fixture) = Fixture::new(true) else {
-        return;
-    };
+    let fixture = Fixture::new(true);
     let mut backend = fixture.backend();
-    let full = sample_news();
+    let full = sample_news(&fixture);
     let related = |id: i64| {
         let text = &full[&id].0;
         ["中兴通讯", "000063", "通信设备"]
@@ -484,8 +467,11 @@ fn news_quiz_partition_answer_journal_and_stats() {
     assert_eq!(latest["tags"], json!(["news"]));
     assert!(latest["picks"][0].is_string() && latest["correctIds"].is_array());
     assert_eq!(latest["outcome"]["correct"], false);
+    assert_eq!(latest["outcome"]["legacyCorrect"], false);
+    assert_eq!(latest["outcome"]["scoring"], "v2");
     assert_eq!(list[1]["confidence"], 5);
     assert_eq!(list[1]["outcome"]["correct"], true);
+    assert_eq!(list[1]["outcome"]["legacyCorrect"], true);
     // 新闻日志只能经 news_quiz_answer 创建。
     let manual = serde_json::from_value(json!({"mode":"news","code":"000063.SZ","date":"2019-02-25","stepDate":"2019-02-25","action":"buy","confidence":3})).unwrap();
     assert!(backend.journal_add(manual).is_err());
@@ -504,10 +490,17 @@ fn news_quiz_partition_answer_journal_and_stats() {
     assert_eq!(journal["byMode"]["news"]["correct"], 5);
     let calibration = journal["calibration"].as_array().unwrap();
     assert_eq!(calibration.len(), 5);
-    assert_eq!(
-        calibration[4],
-        json!({"confidence":5,"count":5,"evaluated":5,"correct":5,"accuracy":1.0})
-    );
+    for (key, value) in json!({"confidence":5,"count":5,"evaluated":5,"correct":5,"accuracy":1.0})
+        .as_object()
+        .unwrap()
+    {
+        assert_eq!(&calibration[4][key], value);
+    }
+    assert!(journal["byMode"]["news"]["baseline"].is_null());
+    assert!(latest["outcome"]["thresholdPct"].is_null());
+    assert!(latest["outcome"]["signedRet"].is_null());
+    assert_eq!(journal["assessment"]["comprehensive"]["count"], 0);
+    assert_eq!(journal["assessment"]["special"]["count"], 0);
     assert_eq!(calibration[2]["count"], 1);
     assert_eq!(calibration[2]["correct"], 0);
     assert_eq!(calibration[0]["accuracy"], Value::Null);
@@ -517,9 +510,7 @@ fn news_quiz_partition_answer_journal_and_stats() {
 
 #[test]
 fn mistakes_due_and_review_schedule_persist() {
-    let Some(fixture) = Fixture::new(true) else {
-        return;
-    };
+    let fixture = Fixture::new(true);
     let mut backend = fixture.backend();
     let quiz = backend.news_quiz_random(None).unwrap();
     let wrong = backend
@@ -613,9 +604,7 @@ fn fake_server(status: &'static str, body: String) -> (String, std::thread::Join
 
 #[test]
 fn coach_uses_local_server_caches_and_never_stores_key() {
-    let Some(fixture) = Fixture::new(true) else {
-        return;
-    };
+    let fixture = Fixture::new(true);
     let mut backend = fixture.backend();
     let quiz = backend.news_quiz_random(Some("surge")).unwrap();
     let answer = backend
@@ -678,6 +667,19 @@ fn coach_uses_local_server_caches_and_never_stores_key() {
             .contains("短线复盘教练")
     );
     let prompt = request["messages"][1]["content"].as_str().unwrap();
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("已评估样本 ≥ 30"));
+    assert!(system.contains("样本太少，暂不下结论"));
+    let groups: Vec<_> = prompt
+        .lines()
+        .filter(|line| line.contains("已评估样本"))
+        .collect();
+    assert!(groups.len() >= 10);
+    for group in groups {
+        for needle in ["正确率", "95% Wilson 区间", "同批基准", "样本不足"] {
+            assert!(group.contains(needle), "{group}");
+        }
+    }
     for needle in [
         "中兴通讯",
         "新闻辨析",
@@ -730,4 +732,69 @@ fn coach_uses_local_server_caches_and_never_stores_key() {
     let mut backend = fixture.backend();
     backend.coach_set_key("").unwrap();
     assert!(!backend.coach_has_key().unwrap());
+}
+
+#[test]
+fn coach_marks_each_small_group_and_only_counts_selected_entries() {
+    let fixture = Fixture::new(false);
+    let mut backend = fixture.backend();
+    let mut ids = Vec::new();
+    for index in 0..31 {
+        let entry = serde_json::from_value(json!({
+            "mode":"daily", "code":"000063.SZ", "date":"2019-02-25", "stepDate":"2019-02-25",
+            "action":"buy", "confidence":if index < 29 { 3 } else { 5 },
+            "pool":if index < 29 { "all" } else { "limitup" },
+            "sentimentPhase":"repair", "role":"leader", "note":"合成测试理由"
+        }))
+        .unwrap();
+        ids.push(backend.journal_add(entry).unwrap()["id"].as_i64().unwrap());
+    }
+    backend.set_settings(json!({"coach":{"enabled":true,"baseUrl":"http://127.0.0.1:9/v1","model":"test-model"}})).unwrap();
+    backend.coach_set_key("synthetic-test-key").unwrap();
+    let kdojo_lib::coach::CoachPlan::Request(request) =
+        backend.coach_prepare(&ids[..30], true).unwrap()
+    else {
+        panic!("首次请求不应命中缓存");
+    };
+    let prompt = request.prompt;
+    let total = prompt
+        .lines()
+        .find(|line| line.starts_with("- 总计："))
+        .unwrap();
+    assert!(total.contains("已评估样本 30（记录 30）"));
+    assert!(!total.contains("样本不足"));
+    assert!(total.contains("正确率 0.00%"));
+    assert!(total.contains("Wilson 区间 [0.00%, 11.35%]"));
+    assert!(total.contains("同批基准 100.00%"));
+    for label in ["综合评估", "题池/all", "信心/3"] {
+        let group = prompt
+            .lines()
+            .find(|line| line.starts_with(&format!("- {label}：")))
+            .unwrap();
+        assert!(
+            group.contains("已评估样本 29") && group.contains("样本不足"),
+            "{group}"
+        );
+    }
+    for label in ["专项训练", "题池/limitup", "信心/5"] {
+        let group = prompt
+            .lines()
+            .find(|line| line.starts_with(&format!("- {label}：")))
+            .unwrap();
+        assert!(
+            group.contains("已评估样本 1（记录 1）") && group.contains("样本不足"),
+            "{group}"
+        );
+    }
+    for label in [
+        "模式/daily",
+        "操作/buy",
+        "阶段/repair",
+        "角色/leader",
+        "月份/",
+        "情绪快照/",
+    ] {
+        assert!(prompt.contains(&format!("- {label}")));
+    }
+    assert!(prompt.contains("v2，看多需比较收益 > 0.5% 才正确"));
 }

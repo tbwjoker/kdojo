@@ -6,7 +6,10 @@ export type BarPeriod = '1m' | '5m' | '15m' | '30m' | '60m' | '1d' | '1w' | '1M'
 export type ChartPeriod = 'time' | BarPeriod;
 export type AdjustMode = 'qfq' | 'hfq' | 'none';
 export type QuizMode = 'daily' | 'minute';
-export type QuizPool = 'all' | 'limitup' | 'broken' | 'first_board' | 'board2plus';
+export type DailyQuizPool = 'all' | 'limitup' | 'broken' | 'first_board' | 'board2plus';
+export type MinuteQuizPool = 'all' | 'surge5' | 'relay' | 'relay_surge';
+export type QuizPool = DailyQuizPool | MinuteQuizPool;
+export type StatVerdict = 'insufficient' | 'better' | 'worse' | 'unclear';
 export type JournalMode = 'daily' | 'minute' | 'free' | 'news';
 export type JournalAction = 'buy' | 'sell' | 'hold' | 'flat';
 export type SentimentPhase = 'ice' | 'repair' | 'climax' | 'ebb';
@@ -223,6 +226,13 @@ export interface QuizInfo {
   mode: QuizMode;
   code: string;
   date: string;
+  startTime?: string | null;
+}
+
+export interface PoolBaseline {
+  samples: number;
+  upRate: number | null;
+  baseline: number | null;
 }
 
 export interface JournalEntryInput {
@@ -251,6 +261,10 @@ export interface JournalOutcome {
   nextOpenRet: number | null; // %
   nextCloseRet: number | null; // %
   correct: boolean | null;
+  legacyCorrect?: boolean | null;
+  scoring?: string | null;
+  thresholdPct?: number | null;
+  signedRet?: number | null; // %
 }
 
 export interface JournalEntry extends JournalEntryInput {
@@ -270,10 +284,24 @@ export interface StatBucket {
   evaluated: number;
   correct: number;
   accuracy: number | null; // 0..1 (null when evaluated === 0)
+  ciLow?: number | null; // 0..1 (95% Wilson CI lower bound)
+  ciHigh?: number | null; // 0..1 (95% Wilson CI upper bound)
+  baselineBull?: number | null; // 0..1 (always-bullish accuracy)
+  baselineBear?: number | null; // 0..1 (1 - baselineBull)
+  baseline?: number | null; // 0..1 (max(baselineBull, baselineBear))
+  edge?: number | null; // -1..1 (accuracy - baseline)
+  verdict?: StatVerdict | null;
+  avgSignedRet?: number | null; // %
+  avgBullRet?: number | null; // % (net of 0.2% cost)
 }
 
 export interface CalibrationBucket extends StatBucket {
   confidence: number; // 1..5
+}
+
+export interface StatsAssessment {
+  comprehensive: StatBucket;
+  special: StatBucket;
 }
 
 export interface JournalStatsParams {
@@ -284,6 +312,7 @@ export interface JournalStatsParams {
 
 export interface JournalStats {
   total: StatBucket;
+  assessment?: StatsAssessment;
   byMode: Record<string, StatBucket>;
   byAction: Record<string, StatBucket>;
   bySentiment: Record<string, StatBucket>;

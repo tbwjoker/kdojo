@@ -34,17 +34,17 @@ fn main() -> Result<(), String> {
                 )?,
             )
             .map_err(|error| error.to_string())?,
-            "get_day_info" => serde_json::to_value(
-                backend
-                    .engine()?
-                    .day_info(string("code")?, string("date")?)?,
-            )
+            "get_day_info" => serde_json::to_value(backend.engine()?.day_info_visible(
+                string("code")?,
+                string("date")?,
+                request.get("asOf").and_then(Value::as_str),
+            )?)
             .map_err(|error| error.to_string())?,
-            "get_sentiment" => serde_json::to_value(
-                backend
-                    .engine()?
-                    .sentiment(string("start")?, string("end")?)?,
-            )
+            "get_sentiment" => serde_json::to_value(backend.engine()?.sentiment_visible(
+                string("start")?,
+                string("end")?,
+                request.get("asOf").and_then(Value::as_str),
+            )?)
             .map_err(|error| error.to_string())?,
             "get_sentiment_overview" => {
                 serde_json::to_value(backend.engine()?.sentiment_overview(string("bucket")?)?)
@@ -52,6 +52,19 @@ fn main() -> Result<(), String> {
             }
             "get_ladder" => serde_json::to_value(backend.engine()?.ladder(string("date")?)?)
                 .map_err(|error| error.to_string())?,
+            "pool_baseline" => serde_json::to_value(
+                backend
+                    .engine()?
+                    .pool_baseline(string("mode")?, string("pool")?)?,
+            )
+            .map_err(|error| error.to_string())?,
+            "random_quiz" => serde_json::to_value(backend.engine()?.quiz(
+                string("mode")?,
+                string("pool")?,
+                request.get("start").and_then(Value::as_str),
+                request.get("end").and_then(Value::as_str),
+            )?)
+            .map_err(|error| error.to_string())?,
             "journal_add" => backend.journal_add(
                 serde_json::from_value(request["entry"].clone())
                     .map_err(|error| error.to_string())?,

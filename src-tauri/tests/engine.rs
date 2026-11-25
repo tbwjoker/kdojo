@@ -149,6 +149,481 @@ fn input(mode: &str, action: &str, time: Option<&str>, code: &str, date: &str) -
     .unwrap()
 }
 
+fn assert_fields(actual: &Value, expected: Value) {
+    for (key, value) in expected.as_object().unwrap() {
+        assert_eq!(&actual[key], value, "{key}");
+    }
+}
+
+#[test]
+fn threshold_boundaries_recompute_historical_judgments() {
+    let fixture = Fixture::new();
+    let path = fixture.directory.path().join("daily/2024.parquet");
+    let app = tempfile::tempdir().unwrap();
+    for (price, expected) in [(10.05, false), (10.051, true)] {
+        rewrite(
+            &path,
+            &format!("UPDATE original SET open={price},close={price} WHERE date='2024-01-03'"),
+        );
+        let mut backend = fixture.backend(app.path());
+        for mode in ["daily", "minute"] {
+            for action in ["buy", "hold", "sell", "flat", "watch"] {
+                let entry = input(mode, action, Some("09:30"), "600519.SH", "2024-01-02");
+                let id = backend.journal_add(entry).unwrap()["id"].as_i64().unwrap();
+                let result = backend.journal_outcome(id).unwrap();
+                let bullish = matches!(action, "buy" | "hold");
+                assert_eq!(
+                    result.correct,
+                    Some(expected == bullish),
+                    "{mode}/{action}/{price}"
+                );
+                assert_eq!(result.threshold_pct, Some(0.5));
+                assert_eq!(result.scoring, "v2");
+                assert_eq!(result.legacy_correct, Some(bullish));
+                let comparison = if expected { 0.51 } else { 0.5 };
+                assert_eq!(
+                    result.signed_ret,
+                    Some(if bullish { comparison } else { -comparison })
+                );
+            }
+        }
+    }
+    let mut reopened = fixture.backend(app.path());
+    assert_eq!(reopened.journal_outcome(1).unwrap().correct, Some(true));
+    assert_eq!(reopened.journal_outcome(1).unwrap().signed_ret, Some(0.51));
+}
+
+#[test]
+fn surge_start_is_first_minute_touch_and_ignores_later_outcomes() {
+    let fixture = Fixture::new();
+    let path = fixture
+        .directory
+        .path()
+        .join("minute/2024-01/600519.SH.parquet");
+    rewrite(&path, "UPDATE original SET high_cents=1049,close_cents=1000;
+        UPDATE original SET high_cents=1050 WHERE strftime(datetime,'%H:%M')='10:07';
+        UPDATE original SET high_cents=1100,close_cents=1100 WHERE strftime(datetime,'%H:%M')>'10:07'");
+    let mut engine = fixture.engine();
+    let quiz = engine
+        .quiz("minute", "surge5", Some("2024-01-02"), Some("2024-01-02"))
+        .unwrap();
+    assert_eq!(quiz.start_time.as_deref(), Some("10:07"));
+    assert_eq!(
+        engine
+            .quiz(
+                "minute",
+                "relay_surge",
+                Some("2024-01-03"),
+                Some("2024-01-03")
+            )
+            .unwrap()
+            .start_time
+            .as_deref(),
+        Some("10:07")
+    );
+    let prefix = bars(&mut engine, "1m", json!("2024-01-02 10:07"), 241, "none");
+    assert!(
+        prefix.bars[..prefix.bars.len() - 1]
+            .iter()
+            .all(|bar| bar.high < 10.5 && bar.close < 10.5)
+    );
+    assert_eq!(prefix.bars.last().unwrap().high, 10.5);
+    rewrite(
+        &path,
+        "UPDATE original SET high_cents=1000,close_cents=900 WHERE strftime(datetime,'%H:%M')>'10:07'",
+    );
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "UPDATE original SET is_limit_up=false,broken=true,board=0 WHERE date='2024-01-02'",
+    );
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET close=9 WHERE date='2024-01-02'",
+    );
+    let mut changed = fixture.engine();
+    assert_eq!(
+        changed
+            .quiz("minute", "surge5", Some("2024-01-02"), Some("2024-01-02"))
+            .unwrap()
+            .start_time,
+        quiz.start_time
+    );
+    rewrite(
+        &path,
+        "UPDATE original SET high_cents=1049,close_cents=1000;
+        UPDATE original SET close_cents=1050 WHERE strftime(datetime,'%H:%M')='09:35'",
+    );
+    assert_eq!(
+        fixture
+            .engine()
+            .quiz("minute", "surge5", Some("2024-01-02"), Some("2024-01-02"))
+            .unwrap()
+            .start_time
+            .as_deref(),
+        Some("09:35")
+    );
+    rewrite(
+        &path,
+        "UPDATE original SET high_cents=1049,close_cents=1049",
+    );
+    assert!(
+        fixture
+            .engine()
+            .quiz("minute", "surge5", Some("2024-01-02"), Some("2024-01-02"))
+            .is_err()
+    );
+    rewrite(&path, "UPDATE original SET high_cents=1100");
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET high=10.49",
+    );
+    assert!(
+        fixture
+            .engine()
+            .quiz("minute", "surge5", Some("2024-01-02"), Some("2024-01-02"))
+            .is_err()
+    );
+}
+
+fn intraday_snapshot(engine: &mut Engine, date: &str, time: &str) -> Value {
+    let as_of = format!("{date} {time}:00");
+    let end = json!(format!("{date} {time}"));
+    json!({
+        "minute": engine.bars("600519.SH", "1m", Some(&end), Some(241), Some("none")).unwrap(),
+        "fiveMinute": engine.bars("600519.SH", "5m", Some(&end), Some(50), Some("none")).unwrap(),
+        "daily": engine.bars("600519.SH", "1d", Some(&end), Some(60), Some("none")).unwrap(),
+        "weekly": engine.bars("600519.SH", "1w", Some(&end), Some(10), Some("none")).unwrap(),
+        "monthly": engine.bars("600519.SH", "1M", Some(&end), Some(5), Some("none")).unwrap(),
+        "dayInfo": engine.day_info_visible("600519.SH", date, Some(&as_of)).unwrap(),
+        "ladder": engine.ladder_visible(date, true, Some(&as_of)).unwrap(),
+        "themes": engine.themes(date, Some(&as_of)).unwrap(),
+        "sentiment": engine.sentiment_visible("2024-01-01", date, Some(&as_of)).unwrap(),
+        "snapshot": engine.snapshot("minute", date)
+    })
+}
+
+#[test]
+fn intraday_responses_ignore_future_ohlc_flags_and_sentiment() {
+    let fixture = Fixture::new();
+    let minute_path = fixture
+        .directory
+        .path()
+        .join("minute/2024-01/600519.SH.parquet");
+    rewrite(
+        &minute_path,
+        "UPDATE original SET high_cents=1049,close_cents=1000;
+        UPDATE original SET high_cents=1050 WHERE strftime(datetime,'%H:%M')='10:07'",
+    );
+    let mut engine = fixture.engine();
+    let quiz = engine
+        .quiz("minute", "surge5", Some("2024-01-02"), Some("2024-01-02"))
+        .unwrap();
+    let time = quiz.start_time.as_deref().unwrap();
+    assert_eq!(time, "10:07");
+    let at_start = intraday_snapshot(&mut engine, &quiz.date, time);
+    let before_start = intraday_snapshot(&mut engine, &quiz.date, "10:06");
+    for field in [
+        "isLimitUp",
+        "touchedUp",
+        "broken",
+        "board",
+        "pctChg",
+        "turnover",
+        "turnoverFree",
+        "volumeRatio",
+        "pe",
+        "peTtm",
+        "pb",
+        "totalMv",
+        "circMv",
+    ] {
+        assert!(at_start["dayInfo"][field].is_null(), "{field}");
+    }
+    assert_eq!(at_start["dayInfo"]["preClose"], 10.);
+    assert_eq!(at_start["dayInfo"]["limitUp"], 11.);
+    assert!(at_start["ladder"].as_array().unwrap().is_empty());
+    assert!(at_start["themes"].as_array().unwrap().is_empty());
+    assert_eq!(at_start["sentiment"].as_array().unwrap().len(), 1);
+    assert_eq!(at_start["sentiment"][0]["date"], "2024-01-01");
+    assert_eq!(at_start["snapshot"]["date"], "2024-01-01");
+    for period in ["daily", "weekly", "monthly"] {
+        assert!(at_start[period]["bars"].as_array().unwrap().iter().all(|bar|
+            bar["t"].as_i64().unwrap() < timestamp(day("2024-01-02").unwrap(), 0, 0)));
+    }
+    assert!(
+        at_start["minute"]["bars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|bar| bar["isLimitUp"].is_null() && bar["board"].is_null())
+    );
+    rewrite(
+        &minute_path,
+        "UPDATE original SET open_cents=2000,high_cents=3000,low_cents=1500,close_cents=2500,volume=9000,amount=999999 WHERE strftime(datetime,'%H:%M')>'10:07'",
+    );
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET high=30,low=1,close=25,volume=9000,amount=999999,pct_chg=150,turnover=99,pe=500 WHERE date='2024-01-02'",
+    );
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "UPDATE original SET is_limit_up=false,touched_up=true,broken=true,board=0 WHERE date='2024-01-02'",
+    );
+    rewrite(
+        &fixture.directory.path().join("sentiment.parquet"),
+        "UPDATE original SET n_limit_up=9000,n_broken=8000,broken_rate=0.9 WHERE date='2024-01-02'",
+    );
+    let mut changed = fixture.engine();
+    assert_eq!(intraday_snapshot(&mut changed, &quiz.date, time), at_start);
+    assert_eq!(
+        intraday_snapshot(&mut changed, &quiz.date, "10:06"),
+        before_start
+    );
+    let closed = changed
+        .day_info_visible("600519.SH", &quiz.date, Some("2024-01-02 15:00:00"))
+        .unwrap();
+    assert_eq!(closed["pctChg"], 150.);
+    assert_eq!(closed["broken"], true);
+    assert_eq!(
+        closed,
+        changed
+            .day_info_visible("600519.SH", &quiz.date, None)
+            .unwrap()
+    );
+    assert!(
+        changed
+            .day_info_visible("600519.SH", "2024-01-03", Some("2024-01-02 10:07:00"))
+            .is_err()
+    );
+    assert!(
+        changed
+            .day_info_visible("600519.SH", &quiz.date, Some("invalid"))
+            .is_err()
+    );
+    assert!(
+        changed
+            .sentiment_visible(&quiz.date, &quiz.date, Some("2024-01-02 10:07:00"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        changed
+            .sentiment_visible(&quiz.date, &quiz.date, Some("2024-01-02 15:00:00"))
+            .unwrap()[0]
+            .n_limit_up,
+        9000
+    );
+}
+
+#[test]
+fn relay_uses_previous_market_day_and_legacy_pools_are_daily_only() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    for pool in ["limitup", "broken", "first_board", "board2plus"] {
+        assert_eq!(
+            engine.quiz("minute", pool, None, None).unwrap_err(),
+            "该题池会泄漏当日结果，分时盲测请用冲高题/接力题"
+        );
+        assert!(
+            engine
+                .pool_baseline("minute", pool)
+                .unwrap_err()
+                .contains("泄漏")
+        );
+    }
+    for pool in ["all", "relay", "relay_surge", "surge5"] {
+        let quiz = engine
+            .quiz("minute", pool, Some("2024-01-03"), Some("2024-01-03"))
+            .unwrap();
+        assert_eq!(quiz.start_time.as_deref(), Some("09:30"));
+    }
+    assert!(
+        engine
+            .quiz("minute", "relay", Some("2024-01-02"), Some("2024-01-02"))
+            .is_err()
+    );
+    assert!(
+        engine
+            .quiz(
+                "minute",
+                "relay_surge",
+                Some("2024-01-02"),
+                Some("2024-01-02")
+            )
+            .is_err()
+    );
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "UPDATE original SET first_board=true,is_limit_up=true,broken=true,board=2 WHERE date='2024-01-02'",
+    );
+    let mut engine = fixture.engine();
+    for pool in ["all", "limitup", "broken", "first_board", "board2plus"] {
+        let quiz = engine
+            .quiz("daily", pool, Some("2024-01-02"), Some("2024-01-02"))
+            .unwrap();
+        assert_eq!(quiz.start_time, None);
+        assert!(
+            serde_json::to_value(quiz)
+                .unwrap()
+                .get("startTime")
+                .is_none()
+        );
+    }
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "DELETE FROM original WHERE date='2024-01-02'",
+    );
+    assert!(
+        fixture
+            .engine()
+            .quiz("minute", "relay", Some("2024-01-03"), Some("2024-01-03"))
+            .is_err()
+    );
+}
+
+#[test]
+fn assessment_separates_all_special_legacy_and_free_and_filters() {
+    let fixture = Fixture::new();
+    let app = tempfile::tempdir().unwrap();
+    let mut backend = fixture.backend(app.path());
+    for (mode, pool) in [
+        ("daily", "all"),
+        ("minute", "all"),
+        ("daily", "limitup"),
+        ("minute", "surge5"),
+        ("minute", "relay"),
+        ("minute", "relay_surge"),
+        ("minute", "limitup"),
+        ("free", "all"),
+    ] {
+        let mut entry = input(mode, "buy", Some("09:30"), "600519.SH", "2024-01-02");
+        entry.pool = Some(pool.into());
+        backend.journal_add(entry).unwrap();
+    }
+    let stats = backend.journal_stats(None, None, None).unwrap();
+    assert_eq!(stats.total.count, 8);
+    assert_eq!(stats.assessment.comprehensive.evaluated, 2);
+    assert_eq!(stats.assessment.comprehensive.accuracy, Some(0.5));
+    assert_eq!(stats.assessment.comprehensive.baseline, Some(0.5));
+    assert_eq!(stats.assessment.special.evaluated, 4);
+    assert_eq!(stats.assessment.special.baseline, Some(0.75));
+    assert_eq!(stats.by_pool["limitup"].count, 1);
+    assert_eq!(stats.by_pool["limitup · 旧题池（含结果信息）"].count, 1);
+    assert_eq!(stats.calibration[3].counts.baseline, stats.total.baseline);
+    let filtered = backend
+        .journal_stats(Some("minute"), Some("limitup"), None)
+        .unwrap();
+    assert_eq!(filtered.total.count, 1);
+    assert_eq!(filtered.assessment.comprehensive.count, 0);
+    assert_eq!(filtered.assessment.special.count, 0);
+    let filtered = backend
+        .journal_stats(Some("minute"), Some("relay"), None)
+        .unwrap();
+    assert_eq!(filtered.assessment.special.count, 1);
+}
+
+#[test]
+fn pool_baselines_use_evaluable_market_days_and_cache_per_mode_pool() {
+    let fixture = Fixture::new();
+    for directory in ["daily", "daily_flags"] {
+        rewrite(
+            &fixture
+                .directory
+                .path()
+                .join(format!("{directory}/2023.parquet")),
+            "DELETE FROM original",
+        );
+        rewrite(
+            &fixture
+                .directory
+                .path()
+                .join(format!("{directory}/2024.parquet")),
+            "DELETE FROM original WHERE date NOT BETWEEN '2024-01-01' AND '2024-01-04'",
+        );
+    }
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET open=10.1 WHERE date='2024-01-03';
+        UPDATE original SET open=12 WHERE date='2024-01-04';
+        INSERT INTO original SELECT * FROM original WHERE date='2024-01-02'",
+    );
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "INSERT INTO original SELECT * FROM original WHERE date='2024-01-02'",
+    );
+    let mut engine = fixture.engine();
+    for (mode, pool, samples, rate) in [
+        ("daily", "all", 4, Some(0.25)),
+        ("daily", "limitup", 2, Some(0.5)),
+        ("daily", "broken", 2, Some(0.)),
+        ("daily", "first_board", 0, None),
+        ("daily", "board2plus", 2, Some(0.5)),
+        ("minute", "all", 2, Some(0.5)),
+        ("minute", "surge5", 2, Some(0.5)),
+        ("minute", "relay", 1, Some(0.)),
+        ("minute", "relay_surge", 1, Some(0.)),
+    ] {
+        let baseline = engine.pool_baseline(mode, pool).unwrap();
+        assert_eq!(baseline.samples, samples, "{mode}/{pool}");
+        assert_eq!(baseline.up_rate, rate, "{mode}/{pool}");
+        assert_eq!(baseline.baseline, rate.map(|rate| rate.max(1. - rate)));
+        assert_eq!(engine.pool_baseline(mode, pool).unwrap(), baseline);
+    }
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET close=10",
+    );
+    assert_eq!(
+        engine.pool_baseline("daily", "all").unwrap().up_rate,
+        Some(0.25)
+    );
+    assert_eq!(
+        fixture
+            .engine()
+            .pool_baseline("daily", "all")
+            .unwrap()
+            .up_rate,
+        Some(0.)
+    );
+    assert!(engine.pool_baseline("news", "all").is_err());
+    assert!(engine.pool_baseline("daily", "surge5").is_err());
+    assert!(engine.pool_baseline("minute", "invalid").is_err());
+}
+
+#[test]
+fn pool_baseline_crosses_year_files_and_handles_missing_minute_coverage() {
+    let fixture = Fixture::new();
+    for directory in ["daily", "daily_flags"] {
+        rewrite(
+            &fixture
+                .directory
+                .path()
+                .join(format!("{directory}/2023.parquet")),
+            "DELETE FROM original WHERE date<>'2023-12-29'",
+        );
+        rewrite(
+            &fixture
+                .directory
+                .path()
+                .join(format!("{directory}/2024.parquet")),
+            "DELETE FROM original WHERE date<>'2024-01-01'",
+        );
+    }
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET close=10.1",
+    );
+    std::fs::remove_file(fixture.directory.path().join("minute_index.parquet")).unwrap();
+    let mut engine = fixture.engine();
+    let daily = engine.pool_baseline("daily", "all").unwrap();
+    assert_eq!(daily.samples, 2);
+    assert_eq!(daily.up_rate, Some(1.));
+    let minute = engine.pool_baseline("minute", "all").unwrap();
+    assert_eq!(minute.samples, 0);
+    assert_eq!(minute.up_rate, None);
+    assert_eq!(minute.baseline, None);
+}
+
 #[test]
 fn all_periods_and_adjustments_never_leak_future() {
     let fixture = Fixture::new();
@@ -888,27 +1363,27 @@ fn training_stats_group_correct_and_unavailable_outcomes_and_filter_created_date
             .unwrap();
     }
     let stats = serde_json::to_value(backend.journal_stats(None, None, None).unwrap()).unwrap();
-    assert_eq!(
-        stats["total"],
-        json!({"count":6,"evaluated":4,"correct":3,"accuracy":0.75})
+    assert_fields(
+        &stats["total"],
+        json!({"count":6,"evaluated":4,"correct":3,"accuracy":0.75}),
     );
     assert_eq!(stats["byConfidence"].as_object().unwrap().len(), 5);
-    assert_eq!(
-        stats["byConfidence"]["4"],
-        json!({"count":2,"evaluated":1,"correct":1,"accuracy":1.0})
+    assert_fields(
+        &stats["byConfidence"]["4"],
+        json!({"count":2,"evaluated":1,"correct":1,"accuracy":1.0}),
     );
-    assert_eq!(
-        stats["byPool"]["limitup"],
-        json!({"count":2,"evaluated":2,"correct":1,"accuracy":0.5})
+    assert_fields(
+        &stats["byPool"]["limitup"],
+        json!({"count":2,"evaluated":2,"correct":1,"accuracy":0.5}),
     );
-    assert_eq!(
-        stats["byPool"]["broken"],
-        json!({"count":1,"evaluated":0,"correct":0,"accuracy":null})
+    assert_fields(
+        &stats["byPool"]["broken · 旧题池（含结果信息）"],
+        json!({"count":1,"evaluated":0,"correct":0,"accuracy":null}),
     );
     assert_eq!(stats["byPool"].as_object().unwrap().len(), 4);
-    assert_eq!(
-        stats["byPhase"]["ice"],
-        json!({"count":2,"evaluated":1,"correct":1,"accuracy":1.0})
+    assert_fields(
+        &stats["byPhase"]["ice"],
+        json!({"count":2,"evaluated":1,"correct":1,"accuracy":1.0}),
     );
     assert_eq!(stats["byPhase"]["repair"]["correct"], 1);
     assert_eq!(stats["byPhase"]["ebb"]["accuracy"], 0.0);
@@ -919,9 +1394,9 @@ fn training_stats_group_correct_and_unavailable_outcomes_and_filter_created_date
     assert_eq!(stats["byRole"]["laggard"]["accuracy"], Value::Null);
     assert_eq!(stats["byRole"]["unknown"]["correct"], 1);
     assert_eq!(stats["byMonth"]["2025-01"]["count"], 1);
-    assert_eq!(
-        stats["byMonth"]["2025-02"],
-        json!({"count":3,"evaluated":2,"correct":1,"accuracy":0.5})
+    assert_fields(
+        &stats["byMonth"]["2025-02"],
+        json!({"count":3,"evaluated":2,"correct":1,"accuracy":0.5}),
     );
     assert_eq!(stats["byMonth"]["2025-03"]["count"], 2);
     assert_eq!(stats["byMonth"].as_object().unwrap().len(), 3);
@@ -931,9 +1406,9 @@ fn training_stats_group_correct_and_unavailable_outcomes_and_filter_created_date
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        filtered["total"],
-        json!({"count":1,"evaluated":1,"correct":0,"accuracy":0.0})
+    assert_fields(
+        &filtered["total"],
+        json!({"count":1,"evaluated":1,"correct":0,"accuracy":0.0}),
     );
     for group in [
         "byMode",
@@ -955,9 +1430,9 @@ fn training_stats_group_correct_and_unavailable_outcomes_and_filter_created_date
             &filtered["total"]
         );
     }
-    assert_eq!(
-        filtered["byConfidence"]["5"],
-        json!({"count":0,"evaluated":0,"correct":0,"accuracy":null})
+    assert_fields(
+        &filtered["byConfidence"]["5"],
+        json!({"count":0,"evaluated":0,"correct":0,"accuracy":null}),
     );
     assert_eq!(
         backend

@@ -20,12 +20,18 @@ import type {
 import type { BottomTab } from '../state/types';
 import {
   ACTION_LABELS,
+  DEFAULT_THRESHOLD_PCT,
   MODE_LABELS,
+  VERDICT_LABELS,
   actionBadgeClass,
+  formatCiRange,
   formatPct,
   formatRatePct,
+  formatRatioPct,
   formatSentimentTierLabel,
+  formatThresholdRule,
   pctColorClass,
+  verdictBadgeClass,
 } from '../utils/format';
 import { tip } from './Tooltip';
 import { EmptyState, SkeletonRows, TopProgressBar } from './UiPrimitives';
@@ -154,7 +160,7 @@ export function BottomPanel({
               onClick={() => onChangeTab('stats')}
             >
               <BarChart2 size={12} strokeWidth={1.8} />
-              <span>胜率统计</span>
+              <span>正确率统计</span>
               {stats && stats.total.evaluated > 0 && (
                 <span class={`num ${totalAcc >= 50 ? 'text-up' : 'text-down'}`}>
                   {totalAcc.toFixed(1)}%
@@ -204,6 +210,9 @@ export function BottomPanel({
                   onInput={(e) => setKeyword((e.target as HTMLInputElement).value)}
                 />
               </div>
+              <span class="text-muted" style={{ fontSize: '11px', whiteSpace: 'nowrap' }}>
+                规则：{formatThresholdRule(DEFAULT_THRESHOLD_PCT)}
+              </span>
             </>
           )}
 
@@ -389,7 +398,22 @@ export function BottomPanel({
             )
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px' }} class="num">
+              <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center', fontSize: '12px' }} class="num">
+                {stats?.assessment?.comprehensive && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <span class="text-secondary">真实水平</span>
+                    <b class={stats.assessment.comprehensive.verdict === 'better' ? 'text-up' : 'text-bright'}>
+                      {formatRatioPct(stats.assessment.comprehensive.accuracy)}
+                    </b>
+                    <span class="text-muted" style={{ fontSize: '11px' }}>
+                      [{formatCiRange(stats.assessment.comprehensive.ciLow, stats.assessment.comprehensive.ciHigh)}] · 基{' '}
+                      {formatRatioPct(stats.assessment.comprehensive.baseline)}
+                    </span>
+                    <span class={`badge ${verdictBadgeClass(stats.assessment.comprehensive.verdict)}`}>
+                      {VERDICT_LABELS[stats.assessment.comprehensive.verdict ?? 'insufficient']}
+                    </span>
+                  </span>
+                )}
                 <span class="text-secondary">
                   总记录 <b class="text-bright">{stats?.total.count ?? 0}</b>
                 </span>
@@ -400,7 +424,7 @@ export function BottomPanel({
                   正确数 <b class="text-up">{stats?.total.correct ?? 0}</b>
                 </span>
                 <span class="text-secondary">
-                  综合胜率{' '}
+                  综合正确率{' '}
                   <b class={totalAcc >= 50 ? 'text-up' : 'text-down'}>
                     {stats && stats.total.evaluated > 0 ? `${totalAcc.toFixed(1)}%` : '--'}
                   </b>

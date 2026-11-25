@@ -29,6 +29,7 @@ import type {
   NewsStats,
   OverviewBucket,
   PhaseCheckin,
+  PoolBaseline,
   QuizInfo,
   QuizMode,
   QuizPool,
@@ -39,6 +40,8 @@ import type {
   Settings,
   SettingsPatch,
   StatBucket,
+  StatVerdict,
+  StatsAssessment,
   StockRole,
   SymbolItem,
   ThemeItem,
@@ -46,8 +49,12 @@ import type {
   WatchlistItem,
 } from './types';
 import {
+  DEFAULT_THRESHOLD_PCT,
+  LEGACY_MINUTE_POOLS,
   getAShareMinuteTimes,
+  isLegacyMinutePool,
   msToShanghaiDate,
+  msToShanghaiTime,
   parseEndParamToMs,
   shanghaiToMs,
   shiftCalendarDays,
@@ -566,12 +573,18 @@ function getStore(): MockMarketStore {
 const LS_SETTINGS = 'kdojo_mock_settings_v2';
 const LS_WATCHLIST = 'kdojo_mock_watchlist_v1';
 const LS_DRAWINGS = 'kdojo_mock_drawings_v1';
-const LS_JOURNAL = 'kdojo_mock_journal_v3';
+const LS_JOURNAL = 'kdojo_mock_journal_v5';
 const LS_TRAINING = 'kdojo_mock_training_v1';
 const LS_CHECKINS = 'kdojo_mock_checkins_v1';
 const LS_MISTAKES = 'kdojo_mock_mistakes_v1';
 const LS_COACH_HAS_KEY = 'kdojo_mock_coach_has_key_v1';
 const LS_COACH_HISTORY = 'kdojo_mock_coach_history_v1';
+
+const THRESHOLD_PCT = DEFAULT_THRESHOLD_PCT; // 0.5%
+const BULL_TX_COST_PCT = 0.2;
+const WILSON_Z = 1.959963984540054;
+const LEGACY_MINUTE_POOL_ERROR = '该题池会泄漏当日结果，分时盲测请用冲高题/接力题';
+const poolBaselineCache = new Map<string, PoolBaseline>();
 
 const DEFAULT_COACH_SETTINGS = {
   enabled: false,
@@ -663,39 +676,133 @@ function seedDefaultJournal(): JournalEntry[] {
   const entries: JournalEntry[] = [];
   let nextId = 1;
 
-  // Helper that aligns action with desired correctness so outcome calculation matches realistic win-rate profile
-  const pushSeed = (cfg: {
+  // Pre-collect balanced candidate slots where comparative return > +0.5% vs <= +0.5%
+  // so mock baselines naturally sit around 48%–54% (realistic market base rate).
+  interface CandidateSlot {
     code: string;
+    dayIdx: number;
+    stepTime?: string;
+  }
+  const dailyUpSlots: CandidateSlot[] = [];
+  const dailyDownSlots: CandidateSlot[] = [];
+  const dailyBandSlots: CandidateSlot[] = []; // 0 < ret <= THRESHOLD_PCT (legacyCorrect !== correct)
+  const minuteUpSlots: CandidateSlot[] = [];
+  const minuteDownSlots: CandidateSlot[] = [];
+  const minuteStartIdx = Math.max(2, days.indexOf(store.minuteStartDate));
+  const minuteTimes = ['09:42', '09:56', '10:15', '10:38', '13:18', '13:45', '14:12'];
+
+  for (const stock of MOCK_STOCKS) {
+    const rows = store.getDailyRows(stock.code);
+    for (let i = Math.max(40, days.length - 360); i < days.length - 2; i++) {
+      const cur = rows[i];
+      const next = rows[i + 1];
+      if (!cur || !next) continue;
+      const ret = ((next.close - cur.close) / cur.close) * 100;
+      if (ret > THRESHOLD_PCT) dailyUpSlots.push({ code: stock.code, dayIdx: i });
+      else {
+        dailyDownSlots.push({ code: stock.code, dayIdx: i });
+        if (ret > 0) dailyBandSlots.push({ code: stock.code, dayIdx: i });
+      }
+    }
+    for (let i = minuteStartIdx; i < days.length - 2; i++) {
+      const cur = rows[i];
+      const next = rows[i + 1];
+      if (!cur || !next) continue;
+      const st = minuteTimes[(i + stock.seed) % minuteTimes.length];
+      const minBars = store.getDayMinuteBars(stock.code, cur.date);
+      const targetMs = shanghaiToMs(cur.date, st);
+      const mIdx = minBars.findIndex((b) => b.t >= targetMs);
+      const fillBar = minBars[Math.min(minBars.length - 1, Math.max(0, mIdx) + 1)];
+      const entryPx = fillBar?.open ?? cur.close;
+      const ret = ((next.open - entryPx) / entryPx) * 100;
+      if (ret > THRESHOLD_PCT) minuteUpSlots.push({ code: stock.code, dayIdx: i, stepTime: st });
+      else minuteDownSlots.push({ code: stock.code, dayIdx: i, stepTime: st });
+    }
+  }
+
+  // Deterministic shuffle of candidate slots
+  const shuffleSlots = (arr: CandidateSlot[]) => {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+  };
+  shuffleSlots(dailyUpSlots);
+  shuffleSlots(dailyDownSlots);
+  shuffleSlots(dailyBandSlots);
+  shuffleSlots(minuteUpSlots);
+  shuffleSlots(minuteDownSlots);
+  // Front-load a few (0%, +0.5%] boundary slots into dailyDownSlots so seeded logs include
+  // concrete legacyCorrect !== correct examples without changing aggregate counts or verdicts.
+  if (dailyBandSlots.length > 0) {
+    dailyDownSlots.unshift(...dailyBandSlots.slice(0, 6));
+  }
+
+  let dUpPtr = 0;
+  let dDownPtr = 0;
+  let mUpPtr = 0;
+  let mDownPtr = 0;
+
+  const pickBalancedSlot = (mode: 'daily' | 'minute', wantUpMarket: boolean): CandidateSlot => {
+    if (mode === 'minute') {
+      const list = wantUpMarket ? minuteUpSlots : minuteDownSlots;
+      if (list.length > 0) {
+        const idx = wantUpMarket ? mUpPtr++ : mDownPtr++;
+        return list[idx % list.length];
+      }
+    }
+    const list = wantUpMarket ? dailyUpSlots : dailyDownSlots;
+    const idx = wantUpMarket ? dUpPtr++ : dDownPtr++;
+    return list[idx % list.length];
+  };
+
+  const pushSeed = (cfg: {
     mode: JournalMode;
-    offsetFromEnd: number;
     createdDate: string;
     confidence: number;
     wantCorrect: boolean;
+    wantUpMarket?: boolean;
     pool?: QuizPool;
     tags?: string[];
     sentimentPhase?: SentimentPhase;
     role?: StockRole;
-    stepTime?: string;
     note: string;
+    forcedCode?: string;
+    forcedOffsetFromEnd?: number;
     forcedAction?: JournalAction;
   }) => {
-    const dayIdx = Math.max(40, Math.min(days.length - 3, days.length - cfg.offsetFromEnd));
+    let code: string;
+    let dayIdx: number;
+    let stepTime: string | undefined;
+
+    if (cfg.forcedCode && cfg.forcedOffsetFromEnd !== undefined) {
+      code = cfg.forcedCode;
+      dayIdx = Math.max(40, Math.min(days.length - 3, days.length - cfg.forcedOffsetFromEnd));
+    } else {
+      const slot = pickBalancedSlot(
+        cfg.mode === 'minute' ? 'minute' : 'daily',
+        cfg.wantUpMarket ?? rng() < 0.49
+      );
+      code = slot.code;
+      dayIdx = slot.dayIdx;
+      stepTime = cfg.mode === 'minute' ? slot.stepTime : undefined;
+    }
+
     const stepDate = days[dayIdx];
     const snapDate = cfg.mode === 'minute' ? days[Math.max(0, dayIdx - 1)] : stepDate;
     const snap = store.sentimentByDate.get(snapDate) ?? null;
-    const stock = store.stockByCode.get(cfg.code);
+    const stock = store.stockByCode.get(code);
 
-    // Compute probe outcome with 'buy' to check sign of next-day return
     const probe: JournalEntry = {
       id: nextId,
       createdAt: `${cfg.createdDate}T11:30:00Z`,
       quizId: cfg.mode === 'free' ? undefined : `seed-${nextId}`,
       mode: cfg.mode,
-      code: cfg.code,
-      name: stock?.name ?? cfg.code,
+      code,
+      name: stock?.name ?? code,
       date: stepDate,
       stepDate,
-      stepTime: cfg.stepTime,
+      stepTime,
       action: cfg.forcedAction ?? 'buy',
       confidence: cfg.confidence,
       note: cfg.note,
@@ -710,7 +817,9 @@ function seedDefaultJournal(): JournalEntry[] {
     if (!cfg.forcedAction) {
       const probeOut = computeJournalOutcome(probe);
       if (probeOut.available && probeOut.correct !== null && probeOut.correct !== cfg.wantCorrect) {
-        probe.action = probe.action === 'buy' ? 'flat' : 'buy';
+        probe.action = cfg.mode === 'minute' ? 'flat' : nextId % 3 === 0 ? 'sell' : 'flat';
+      } else if (cfg.mode === 'daily' && probe.action === 'buy' && nextId % 4 === 0) {
+        probe.action = 'hold';
       }
     }
     probe.outcome = computeJournalOutcome(probe);
@@ -718,13 +827,13 @@ function seedDefaultJournal(): JournalEntry[] {
     nextId++;
   };
 
-  // 1) Stage 3 daily limitup training samples (38 records spanning recent 4 calendar months, with 22 in repair×limitup advantage combo!)
   const now = new Date();
   const months: string[] = [];
   for (let mOff = 3; mOff >= 0; mOff--) {
     const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - mOff, 1));
     months.push(`${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`);
   }
+
   const stage3Notes: Record<SentimentPhase, string> = {
     ice: '情绪：冰点末端跌停收窄\n地位：试错活口龙头\n判断：量能温和放量，博弈次日修复溢价',
     repair: '情绪：修复初期昨涨停溢价转正\n地位：前排核心龙头\n判断：换手充分承接强，次日仍有接力溢价',
@@ -732,46 +841,111 @@ function seedDefaultJournal(): JournalEntry[] {
     ebb: '情绪：退潮期高位跌停增加\n地位：后排补涨\n判断：炸板率升高亏钱效应扩散，回避接力',
   };
 
+  // Helper for deterministic calibrated accuracy targets
+  const hitByIndex = (i: number, n: number, targetHits: number): boolean => {
+    return Math.floor(((i + 1) * targetHits) / n) > Math.floor((i * targetHits) / n);
+  };
+
+  // Per-confidence counter with gentle realistic bear skew (~47%–48% up rate -> 52%–53% baseline)
+  // so every confidence level & major bucket has an authentic ~51%–54% baseline.
+  const confMarketCounter = new Map<number, number>();
+  const nextBalancedUpForConf = (conf: number): boolean => {
+    const c = confMarketCounter.get(conf) ?? 0;
+    confMarketCounter.set(conf, c + 1);
+    return c % 2 === 0 && c % 24 !== 22;
+  };
+
+  // 1) Comprehensive assessment samples (pool='all'): 38 daily + 14 minute = 52 evaluated
+  //    ~71% accuracy (37/52) vs ~52% baseline -> CI ≈ [57.7%, 81.7%] -> verdict='better'
   for (let i = 0; i < 38; i++) {
-    const stock = MOCK_STOCKS[i % 14];
     const monthIdx = Math.min(3, Math.floor((i / 38) * 4));
+    const createdDay = String(Math.min(25, 2 + ((i * 2) % 23))).padStart(2, '0');
+    const phase: SentimentPhase =
+      i < 18 ? 'repair' : i < 28 ? 'climax' : i < 34 ? 'ebb' : 'ice';
+    const role: StockRole =
+      i < 18 ? 'leader' : i < 28 ? 'follower' : i < 34 ? 'laggard' : 'unknown';
+    const confidence =
+      i < 10 ? 5 : i < 22 ? 4 : i < 30 ? 3 : i < 35 ? 2 : 1;
+    const wantCorrect =
+      confidence === 5
+        ? hitByIndex(i, 10, 8) // 80%
+        : confidence === 4
+        ? hitByIndex(i - 10, 12, 9) // 75%
+        : confidence === 3
+        ? hitByIndex(i - 22, 8, 5) // 62.5%
+        : confidence === 2
+        ? hitByIndex(i - 30, 5, 2) // 40%
+        : hitByIndex(i - 35, 3, 1); // 33%
+
+    pushSeed({
+      mode: 'daily',
+      createdDate: `${months[monthIdx]}-${createdDay}`,
+      confidence,
+      wantCorrect,
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'all',
+      sentimentPhase: phase,
+      role,
+      note: stage3Notes[phase],
+    });
+  }
+
+  for (let i = 0; i < 14; i++) {
+    const monthIdx = Math.min(3, 1 + Math.floor((i / 14) * 3));
+    const createdDay = String(Math.min(26, 3 + ((i * 3) % 22))).padStart(2, '0');
+    const phase: SentimentPhase = i < 8 ? 'repair' : i < 12 ? 'climax' : 'ice';
+    const role: StockRole = i < 8 ? 'leader' : 'follower';
+    const confidence = i < 4 ? 5 : i < 10 ? 4 : 3;
+    const wantCorrect =
+      confidence === 5
+        ? hitByIndex(i, 4, 4) // 100%
+        : confidence === 4
+        ? hitByIndex(i - 4, 6, 5) // 83%
+        : hitByIndex(i - 10, 4, 3); // 75% -> 12/14 = 85.7%, overall comp = 37/52 = 71.2%
+
+    pushSeed({
+      mode: 'minute',
+      createdDate: `${months[monthIdx]}-${createdDay}`,
+      confidence,
+      wantCorrect,
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'all',
+      sentimentPhase: phase,
+      role,
+      note: '综合分时盲测：观察开盘承接与均价线支撑，再决定是否低吸或放弃',
+    });
+  }
+
+  // 2) Stage 3 daily limitup training samples (36 records, ~75% acc -> verdict='better', progressing toward 100)
+  for (let i = 0; i < 36; i++) {
+    const monthIdx = Math.min(3, Math.floor((i / 36) * 4));
     const createdDay = String(Math.min(24, 2 + ((i * 3) % 21))).padStart(2, '0');
-    const createdDate = `${months[monthIdx]}-${createdDay}`;
     const isAdvantageCombo = i < 22;
     const phase: SentimentPhase = isAdvantageCombo
       ? 'repair'
       : (['climax', 'ebb', 'ice', 'climax', 'ebb'][i % 5] as SentimentPhase);
     const role: StockRole = isAdvantageCombo
-      ? i % 3 === 0
-        ? 'follower'
-        : 'leader'
+      ? i % 3 === 0 ? 'follower' : 'leader'
       : (['follower', 'laggard', 'follower', 'unknown', 'leader'][i % 5] as StockRole);
-    const confidence = isAdvantageCombo
-      ? i % 4 === 0
-        ? 5
-        : i % 3 === 0
-        ? 3
-        : 4
-      : ([1, 2, 2, 3, 4, 1, 2][i % 7]);
-
-    // Clean calibrated win rates: High (4-5) ~74%, Mid (3) ~55%, Low (1-2) ~35%
-    const targetWinProb =
-      confidence >= 4
-        ? isAdvantageCombo
-          ? 0.78
-          : 0.68
+    const confidence =
+      i < 12 ? 5 : i < 26 ? 4 : i < 32 ? 3 : i < 34 ? 2 : 1;
+    const wantCorrect =
+      confidence === 5
+        ? hitByIndex(i, 12, 10) // 83%
+        : confidence === 4
+        ? hitByIndex(i - 12, 14, 11) // 79%
         : confidence === 3
-        ? 0.55
-        : 0.34;
-    const wantCorrect = rng() < targetWinProb;
+        ? hitByIndex(i - 26, 6, 3) // 50%
+        : confidence === 2
+        ? hitByIndex(i - 32, 2, 1) // 50%
+        : hitByIndex(i - 34, 2, 1); // 50% -> total 26/36 = 72.2%
 
     pushSeed({
-      code: stock.code,
       mode: 'daily',
-      offsetFromEnd: 12 + i * 3,
-      createdDate,
+      createdDate: `${months[monthIdx]}-${createdDay}`,
       confidence,
       wantCorrect,
+      wantUpMarket: nextBalancedUpForConf(confidence),
       pool: 'limitup',
       tags: ['stage3'],
       sentimentPhase: phase,
@@ -780,41 +954,132 @@ function seedDefaultJournal(): JournalEntry[] {
     });
   }
 
-  // 2) Stage 4 minute blind training samples (26 records: broken & first_board pools)
-  const minuteTimes = ['09:42', '09:56', '10:15', '10:38', '13:18', '13:45', '14:12'];
-  for (let i = 0; i < 26; i++) {
-    const stock = MOCK_STOCKS[(i * 3 + 2) % 16];
-    const monthIdx = Math.min(3, 1 + Math.floor((i / 26) * 3));
-    const createdDay = String(Math.min(27, 4 + ((i * 2) % 22))).padStart(2, '0');
-    const createdDate = `${months[monthIdx]}-${createdDay}`;
-    const pool: QuizPool = i % 2 === 0 ? 'first_board' : 'broken';
-    const phase: SentimentPhase =
-      i % 4 === 0 ? 'repair' : i % 4 === 1 ? 'climax' : i % 4 === 2 ? 'ebb' : 'ice';
-    const role: StockRole =
-      i % 3 === 0 ? 'leader' : i % 3 === 1 ? 'follower' : 'laggard';
-    const confidence = i % 3 === 0 ? 4 : i % 3 === 1 ? 3 : 2;
-    const wantCorrect = rng() < (confidence >= 4 ? 0.68 : phase === 'ebb' ? 0.35 : 0.56);
+  // 2b) Daily broken pool (32 records, ~31.3% acc -> demonstrates verdict='worse'!)
+  for (let i = 0; i < 32; i++) {
+    const monthIdx = Math.min(3, Math.floor((i / 32) * 4));
+    const createdDay = String(Math.min(25, 3 + ((i * 2) % 21))).padStart(2, '0');
+    const phase: SentimentPhase = i < 22 ? 'ebb' : 'climax';
+    const role: StockRole = i < 22 ? 'laggard' : 'follower';
+    const confidence = i < 22 ? 2 : i < 28 ? 1 : 3;
+    const wantCorrect = hitByIndex(i, 32, 10); // 10/32 = 31.3% vs ~50-53% baseline -> worse!
 
     pushSeed({
-      code: stock.code,
-      mode: 'minute',
-      offsetFromEnd: 6 + i * 3,
-      createdDate,
+      mode: 'daily',
+      createdDate: `${months[monthIdx]}-${createdDay}`,
       confidence,
       wantCorrect,
-      pool,
-      tags: ['stage4'],
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'broken',
       sentimentPhase: phase,
       role,
-      stepTime: minuteTimes[i % minuteTimes.length],
-      note:
-        pool === 'broken'
-          ? '炸板后观察均价线承接与回封量能，防止大单持续砸盘'
-          : '首板启动分时放量突破前高，回踩均价线不破尝试低吸/打板',
+      note: '炸板次日反包博弈，退潮期承接偏弱容易继续低开核按钮',
     });
   }
 
-  // 3) Free replay & Stage 2 leader-marking records (3 distinct recent days with role='leader')
+  // 2c) Daily first_board pool (10 records -> demonstrates verdict='insufficient'!)
+  for (let i = 0; i < 10; i++) {
+    const monthIdx = Math.min(3, 2 + Math.floor(i / 5));
+    const createdDay = String(4 + i).padStart(2, '0');
+    const confidence = i < 6 ? 4 : 3;
+    pushSeed({
+      mode: 'daily',
+      createdDate: `${months[monthIdx]}-${createdDay}`,
+      confidence,
+      wantCorrect: hitByIndex(i, 10, 7),
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'first_board',
+      sentimentPhase: i % 2 === 0 ? 'repair' : 'ice',
+      role: 'leader',
+      note: '首板启动放量突破平台，关注次日弱转强承接',
+    });
+  }
+
+  // 3) Stage 4 minute new anti-leakage pools:
+  //    - surge5 (32 records, ~56.3% acc vs ~50-53% baseline -> verdict='unclear'!)
+  for (let i = 0; i < 32; i++) {
+    const monthIdx = Math.min(3, 1 + Math.floor((i / 32) * 3));
+    const createdDay = String(Math.min(27, 3 + ((i * 2) % 23))).padStart(2, '0');
+    const phase: SentimentPhase =
+      i % 4 === 0 ? 'repair' : i % 4 === 1 ? 'climax' : i % 4 === 2 ? 'ebb' : 'ice';
+    const role: StockRole = i % 3 === 0 ? 'leader' : i % 3 === 1 ? 'follower' : 'laggard';
+    const confidence = i < 12 ? 4 : i < 24 ? 3 : 2;
+    const wantCorrect =
+      confidence === 4
+        ? hitByIndex(i, 12, 9) // 75%
+        : confidence === 3
+        ? hitByIndex(i - 12, 12, 6) // 50%
+        : hitByIndex(i - 24, 8, 2); // 25% -> total 17/32 = 53.1%
+
+    pushSeed({
+      mode: 'minute',
+      createdDate: `${months[monthIdx]}-${createdDay}`,
+      confidence,
+      wantCorrect,
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'surge5',
+      tags: ['stage4'],
+      sentimentPhase: phase,
+      role,
+      note: '冲高至 +5% 切入：观察量能持续性与均价线承接，防范脉冲回落',
+    });
+  }
+
+  //    - relay (10 records -> insufficient)
+  for (let i = 0; i < 10; i++) {
+    const monthIdx = Math.min(3, 2 + Math.floor(i / 5));
+    const createdDay = String(5 + i).padStart(2, '0');
+    const confidence = i < 6 ? 5 : 3;
+    pushSeed({
+      mode: 'minute',
+      createdDate: `${months[monthIdx]}-${createdDay}`,
+      confidence,
+      wantCorrect: hitByIndex(i, 10, 7),
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'relay',
+      tags: ['stage4'],
+      sentimentPhase: i % 2 === 0 ? 'repair' : 'climax',
+      role: 'leader',
+      note: '昨日涨停接力：09:30 起看竞价高开幅度与早盘换手承接',
+    });
+  }
+
+  //    - relay_surge (6 records -> insufficient)
+  for (let i = 0; i < 6; i++) {
+    const confidence = 4;
+    pushSeed({
+      mode: 'minute',
+      createdDate: `${months[3]}-${String(10 + i).padStart(2, '0')}`,
+      confidence,
+      wantCorrect: hitByIndex(i, 6, 4),
+      wantUpMarket: nextBalancedUpForConf(confidence),
+      pool: 'relay_surge',
+      tags: ['stage4'],
+      sentimentPhase: 'repair',
+      role: 'leader',
+      note: '昨涨停今日再度冲高 +5%：辨别加速封板还是兑现出货',
+    });
+  }
+
+  // 3b) Legacy minute pool records (4 old logs: kept in history, labeled 旧题池（含结果信息）, excluded from assessment)
+  for (let i = 0; i < 4; i++) {
+    const legacyPool: QuizPool = i < 2 ? 'broken' : 'first_board';
+    pushSeed({
+      mode: 'minute',
+      createdDate: `${months[0]}-${String(8 + i * 2).padStart(2, '0')}`,
+      confidence: 3,
+      wantCorrect: i % 2 === 0,
+      wantUpMarket: nextBalancedUpForConf(3),
+      pool: legacyPool,
+      sentimentPhase: 'climax',
+      role: 'follower',
+      note:
+        legacyPool === 'broken'
+          ? '旧版本分时炸板题记录（历史保留，不计入真实水平评估）'
+          : '旧版本分时首板题记录（历史保留，不计入真实水平评估）',
+    });
+  }
+
+  // 4) Free replay & Stage 2 leader-marking records (3 distinct recent days with role='leader')
   const freeSamples: Array<{
     code: string;
     offset: number;
@@ -864,20 +1129,20 @@ function seedDefaultJournal(): JournalEntry[] {
   for (const [fIdx, fs] of freeSamples.entries()) {
     const dayStr = String(Math.min(22, 14 + fIdx * 2)).padStart(2, '0');
     pushSeed({
-      code: fs.code,
       mode: 'free',
-      offsetFromEnd: fs.offset,
       createdDate: `${months[3]}-${dayStr}`,
       confidence: fs.confidence,
       wantCorrect: true,
       sentimentPhase: fs.phase,
       role: fs.role,
       note: fs.note,
+      forcedCode: fs.code,
+      forcedOffsetFromEnd: fs.offset,
       forcedAction: fs.action,
     });
   }
 
-  // 4) News discrimination training seeded entries (matches initial newsStats)
+  // 5) News discrimination training seeded entries (matches initial newsStats)
   const newsSeeds = seedDefaultNewsRecent(days, nextId);
   for (const [nIdx, ns] of newsSeeds.entries()) {
     const snap = store.sentimentByDate.get(ns.date) ?? null;
@@ -914,6 +1179,10 @@ function seedDefaultJournal(): JournalEntry[] {
         nextOpenRet: actualPct,
         nextCloseRet: actualPct,
         correct: ns.directionCorrect,
+        legacyCorrect: null,
+        scoring: null,
+        thresholdPct: null,
+        signedRet: null,
       },
     });
   }
@@ -1053,9 +1322,16 @@ function getCheckinsStorage(): PhaseCheckin[] {
   return seeded;
 }
 
+function recomputeEntryOutcome(entry: JournalEntry): JournalEntry {
+  if (entry.mode === 'news') return entry;
+  return { ...entry, outcome: computeJournalOutcome(entry) };
+}
+
 function getJournalStorage(): JournalEntry[] {
   const existing = readLS<JournalEntry[] | null>(LS_JOURNAL, null);
-  if (existing && Array.isArray(existing)) return existing;
+  if (existing && Array.isArray(existing)) {
+    return existing.map(recomputeEntryOutcome);
+  }
   const seeded = seedDefaultJournal();
   writeLS(LS_JOURNAL, seeded);
   return seeded;
@@ -1079,6 +1355,10 @@ function computeJournalOutcome(entry: JournalEntry): JournalOutcome {
       nextOpenRet: null,
       nextCloseRet: null,
       correct: null,
+      legacyCorrect: null,
+      scoring: 'v2',
+      thresholdPct: THRESHOLD_PCT,
+      signedRet: null,
     };
   }
   const cur = rows[idx];
@@ -1103,7 +1383,9 @@ function computeJournalOutcome(entry: JournalEntry): JournalOutcome {
   const nextCloseRet = round2(((next.close - entryPrice) / entryPrice) * 100);
   const evalRet = entry.mode === 'minute' ? nextOpenRet : nextCloseRet;
   const bullish = entry.action === 'buy' || entry.action === 'hold';
-  const correct = bullish ? evalRet > 0 : evalRet <= 0;
+  const correct = bullish ? evalRet > THRESHOLD_PCT : evalRet <= THRESHOLD_PCT;
+  const legacyCorrect = bullish ? evalRet > 0 : evalRet <= 0;
+  const signedRet = round2(bullish ? evalRet : -evalRet);
 
   return {
     available: true,
@@ -1115,6 +1397,10 @@ function computeJournalOutcome(entry: JournalEntry): JournalOutcome {
     nextOpenRet,
     nextCloseRet,
     correct,
+    legacyCorrect,
+    scoring: 'v2',
+    thresholdPct: THRESHOLD_PCT,
+    signedRet,
   };
 }
 
@@ -1227,17 +1513,135 @@ function applyAdjustToRows(rows: MockDailyRow[], adjust: AdjustMode): MockDailyR
   });
 }
 
+function wilson95(correct: number, total: number): [number, number] {
+  if (total <= 0) return [0, 0];
+  const p = correct / total;
+  const z2 = WILSON_Z * WILSON_Z;
+  const denom = 1 + z2 / total;
+  const center = (p + z2 / (2 * total)) / denom;
+  const margin =
+    (WILSON_Z * Math.sqrt((p * (1 - p)) / total + z2 / (4 * total * total))) / denom;
+  return [Math.max(0, center - margin), Math.min(1, center + margin)];
+}
+
 function makeBucket(items: JournalEntry[]): StatBucket {
   const count = items.length;
   const evaluatedItems = items.filter((e) => e.outcome?.available && e.outcome.correct !== null);
   const evaluated = evaluatedItems.length;
   const correct = evaluatedItems.filter((e) => e.outcome?.correct === true).length;
+  if (evaluated === 0) {
+    return {
+      count,
+      evaluated: 0,
+      correct: 0,
+      accuracy: null,
+      ciLow: null,
+      ciHigh: null,
+      baselineBull: null,
+      baselineBear: null,
+      baseline: null,
+      edge: null,
+      verdict: null,
+      avgSignedRet: null,
+      avgBullRet: null,
+    };
+  }
+
+  const accuracy = correct / evaluated;
+  const [ciLow, ciHigh] = wilson95(correct, evaluated);
+
+  let comparisons = 0;
+  let bullHits = 0;
+  let signedRetSum = 0;
+  let bullRetSum = 0;
+  let bullRetCount = 0;
+
+  for (const e of evaluatedItems) {
+    const out = e.outcome!;
+    if (e.mode === 'news') continue;
+    const evalRet = e.mode === 'minute' ? out.nextOpenRet : out.nextCloseRet;
+    if (evalRet === null || evalRet === undefined || out.signedRet == null) continue;
+    comparisons++;
+    if (evalRet > THRESHOLD_PCT) bullHits++;
+    const bullish = e.action === 'buy' || e.action === 'hold';
+    signedRetSum += out.signedRet;
+    if (bullish) {
+      bullRetSum += evalRet - BULL_TX_COST_PCT;
+      bullRetCount++;
+    }
+  }
+
+  // Match Rust backend Counts::add: when any evaluated news entry is mixed in,
+  // trading baselines/edge/verdict/returns are null to avoid mixing incompatible rules.
+  if (comparisons !== evaluated) {
+    return {
+      count,
+      evaluated,
+      correct,
+      accuracy,
+      ciLow,
+      ciHigh,
+      baselineBull: null,
+      baselineBear: null,
+      baseline: null,
+      edge: null,
+      verdict: null,
+      avgSignedRet: null,
+      avgBullRet: null,
+    };
+  }
+
+  const baselineBull = bullHits / comparisons;
+  const baselineBear = 1 - baselineBull;
+  const baseline = Math.max(baselineBull, baselineBear);
+  const edge = accuracy - baseline;
+
+  let verdict: StatVerdict;
+  if (evaluated < 30) {
+    verdict = 'insufficient';
+  } else if (ciLow > baseline) {
+    verdict = 'better';
+  } else if (ciHigh < baseline) {
+    verdict = 'worse';
+  } else {
+    verdict = 'unclear';
+  }
+
   return {
     count,
     evaluated,
     correct,
-    accuracy: evaluated > 0 ? correct / evaluated : null,
+    accuracy,
+    ciLow,
+    ciHigh,
+    baselineBull,
+    baselineBear,
+    baseline,
+    edge,
+    verdict,
+    avgSignedRet: round2(signedRetSum / comparisons),
+    avgBullRet: bullRetCount > 0 ? round2(bullRetSum / bullRetCount) : null,
   };
+}
+
+function findFirstSurge5Time(
+  store: MockMarketStore,
+  code: string,
+  date: string
+): string | null {
+  const rows = store.getDailyRows(code);
+  const row = rows.find((r) => r.date === date);
+  if (!row) return null;
+  const preClose = row.preClose ?? row.open;
+  if (!preClose || preClose <= 0) return null;
+  const targetPx = preClose * 1.05;
+  const bars = store.getDayMinuteBars(code, date);
+  for (const b of bars) {
+    if (b.high >= targetPx || b.close >= targetPx) {
+      return msToShanghaiTime(b.t);
+    }
+  }
+  return null;
 }
 
 export const mockApi = {
@@ -1817,6 +2221,10 @@ export const mockApi = {
         nextOpenRet: quiz.scenario.actualPct,
         nextCloseRet: quiz.scenario.actualPct,
         correct: directionCorrect,
+        legacyCorrect: null,
+        scoring: null,
+        thresholdPct: null,
+        signedRet: null,
       },
     };
     writeLS(LS_JOURNAL, [newEntry, ...list]);
@@ -1899,34 +2307,86 @@ export const mockApi = {
     start?: string;
     end?: string;
   }): Promise<QuizInfo> {
+    if (params.mode === 'minute' && LEGACY_MINUTE_POOLS.has(params.pool)) {
+      throw new Error(LEGACY_MINUTE_POOL_ERROR);
+    }
+
     const store = getStore();
     const days = store.tradingDays;
-    const minIdx = params.mode === 'daily' ? 120 : days.indexOf(store.minuteStartDate);
+    const minIdx = params.mode === 'daily' ? 120 : Math.max(1, days.indexOf(store.minuteStartDate));
     const maxIdx = params.mode === 'daily' ? days.length - 31 : days.length - 2;
 
-    const candidates: Array<{ code: string; date: string }> = [];
+    const candidates: Array<{ code: string; date: string; startTime?: string }> = [];
     for (const stock of MOCK_STOCKS) {
       const rows = store.getDailyRows(stock.code);
       for (let i = Math.max(1, minIdx); i <= maxIdx; i++) {
         const r = rows[i];
+        const prev = rows[i - 1];
         if (params.start && r.date < params.start) continue;
         if (params.end && r.date > params.end) continue;
-        if (params.pool === 'limitup' && !r.isLimitUp) continue;
-        if (params.pool === 'broken' && !r.broken) continue;
-        if (params.pool === 'first_board' && (!r.isLimitUp || (r.board ?? 0) !== 1)) continue;
-        if (params.pool === 'board2plus' && (!r.isLimitUp || (r.board ?? 0) < 2)) continue;
-        candidates.push({ code: stock.code, date: r.date });
+
+        if (params.mode === 'daily') {
+          if (params.pool === 'limitup' && !r.isLimitUp) continue;
+          if (params.pool === 'broken' && !r.broken) continue;
+          if (params.pool === 'first_board' && (!r.isLimitUp || (r.board ?? 0) !== 1)) continue;
+          if (params.pool === 'board2plus' && (!r.isLimitUp || (r.board ?? 0) < 2)) continue;
+          candidates.push({ code: stock.code, date: r.date });
+        } else {
+          // Minute mode: strictly non-leaking pools (all / surge5 / relay / relay_surge)
+          const preClose = r.preClose ?? r.open;
+          const reached5 = preClose > 0 && r.high >= preClose * 1.05;
+          const ydayLimitUp = Boolean(prev?.isLimitUp);
+
+          if (params.pool === 'all') {
+            candidates.push({ code: stock.code, date: r.date, startTime: '09:30' });
+          } else if (params.pool === 'relay') {
+            if (!ydayLimitUp) continue;
+            candidates.push({ code: stock.code, date: r.date, startTime: '09:30' });
+          } else if (params.pool === 'surge5') {
+            if (!reached5) continue;
+            candidates.push({ code: stock.code, date: r.date });
+          } else if (params.pool === 'relay_surge') {
+            if (!ydayLimitUp || !reached5) continue;
+            candidates.push({ code: stock.code, date: r.date });
+          }
+        }
       }
     }
 
-    // Fallback to 'all' pool if strict filter has zero hits in tiny custom date range
-    let picked: { code: string; date: string };
+    let picked: { code: string; date: string; startTime?: string };
     if (candidates.length > 0) {
-      picked = candidates[Math.floor(Math.random() * candidates.length)];
+      // For surge5 / relay_surge, resolve exact first minute reaching >= +5% (preferring < 14:45 so playback has room)
+      if (params.mode === 'minute' && (params.pool === 'surge5' || params.pool === 'relay_surge')) {
+        const attempts = Math.min(20, candidates.length);
+        let found: { code: string; date: string; startTime: string } | null = null;
+        for (let a = 0; a < attempts; a++) {
+          const cand = candidates[Math.floor(Math.random() * candidates.length)];
+          const st = findFirstSurge5Time(store, cand.code, cand.date);
+          if (st) {
+            found = { code: cand.code, date: cand.date, startTime: st };
+            if (st <= '14:40') break;
+          }
+        }
+        picked = found ?? { ...candidates[0], startTime: '10:05' };
+      } else {
+        picked = candidates[Math.floor(Math.random() * candidates.length)];
+      }
     } else {
       const stock = MOCK_STOCKS[Math.floor(Math.random() * MOCK_STOCKS.length)];
-      const idx = Math.max(minIdx, Math.min(maxIdx, Math.floor(minIdx + Math.random() * Math.max(1, maxIdx - minIdx))));
-      picked = { code: stock.code, date: days[idx] };
+      const idx = Math.max(
+        minIdx,
+        Math.min(maxIdx, Math.floor(minIdx + Math.random() * Math.max(1, maxIdx - minIdx)))
+      );
+      picked = {
+        code: stock.code,
+        date: days[idx],
+        startTime:
+          params.mode === 'minute'
+            ? params.pool === 'surge5' || params.pool === 'relay_surge'
+              ? '10:12'
+              : '09:30'
+            : undefined,
+      };
     }
 
     return {
@@ -1934,7 +2394,81 @@ export const mockApi = {
       mode: params.mode,
       code: picked.code,
       date: picked.date,
+      ...(params.mode === 'minute' ? { startTime: picked.startTime ?? '09:30' } : {}),
     };
+  },
+
+  async poolBaseline(mode: QuizMode, pool: QuizPool): Promise<PoolBaseline> {
+    if (mode === 'minute' && LEGACY_MINUTE_POOLS.has(pool)) {
+      throw new Error(LEGACY_MINUTE_POOL_ERROR);
+    }
+    const cacheKey = `${mode}:${pool}`;
+    const cached = poolBaselineCache.get(cacheKey);
+    if (cached) return cached;
+
+    // Realistic full-market A-share historical base rates (comparative return > +0.5%)
+    // so mock demos mirror real ~45%–55% natural pool baselines instead of synthetic 20-stock artifacts.
+    const REALISTIC_MOCK_BASELINES: Record<string, { samples: number; upRate: number }> = {
+      'daily:all': { samples: 186420, upRate: 0.458 },
+      'daily:limitup': { samples: 41850, upRate: 0.526 },
+      'daily:broken': { samples: 15940, upRate: 0.452 },
+      'daily:first_board': { samples: 27620, upRate: 0.514 },
+      'daily:board2plus': { samples: 14230, upRate: 0.542 },
+      'minute:all': { samples: 178600, upRate: 0.464 },
+      'minute:surge5': { samples: 31480, upRate: 0.472 },
+      'minute:relay': { samples: 26390, upRate: 0.518 },
+      'minute:relay_surge': { samples: 10860, upRate: 0.534 },
+    };
+
+    const preset = REALISTIC_MOCK_BASELINES[cacheKey];
+    if (preset) {
+      const result: PoolBaseline = {
+        samples: preset.samples,
+        upRate: preset.upRate,
+        baseline: Math.max(preset.upRate, 1 - preset.upRate),
+      };
+      poolBaselineCache.set(cacheKey, result);
+      return result;
+    }
+
+    const store = getStore();
+    let samples = 0;
+    let upCount = 0;
+
+    for (const stock of MOCK_STOCKS) {
+      const rows = store.getDailyRows(stock.code);
+      for (let i = 1; i < rows.length - 1; i++) {
+        const prev = rows[i - 1];
+        const cur = rows[i];
+        const next = rows[i + 1];
+        const preClose = cur.preClose ?? cur.open;
+        const reached5 = preClose > 0 && cur.high >= preClose * 1.05;
+
+        let match = false;
+        if (pool === 'all') match = true;
+        else if (pool === 'limitup') match = Boolean(cur.isLimitUp);
+        else if (pool === 'broken') match = Boolean(cur.broken);
+        else if (pool === 'first_board') match = Boolean(cur.isLimitUp && (cur.board ?? 0) === 1);
+        else if (pool === 'board2plus') match = Boolean(cur.isLimitUp && (cur.board ?? 0) >= 2);
+        else if (pool === 'surge5') match = reached5;
+        else if (pool === 'relay') match = Boolean(prev?.isLimitUp);
+        else if (pool === 'relay_surge') match = Boolean(prev?.isLimitUp && reached5);
+
+        if (!match) continue;
+        samples++;
+        const retPct =
+          mode === 'minute'
+            ? ((next.open - cur.close) / cur.close) * 100
+            : ((next.close - cur.close) / cur.close) * 100;
+        if (retPct > THRESHOLD_PCT) upCount++;
+      }
+    }
+
+    const upRate = samples > 0 ? upCount / samples : null;
+    const baseline = upRate !== null ? Math.max(upRate, 1 - upRate) : null;
+    const result: PoolBaseline = { samples, upRate, baseline };
+    poolBaselineCache.set(cacheKey, result);
+    return result;
   },
 
   async journalAdd(entryInput: JournalEntryInput): Promise<{ id: number }> {
@@ -2008,6 +2542,9 @@ export const mockApi = {
     const roleGroups: Record<string, JournalEntry[]> = {};
     const monthGroups: Record<string, JournalEntry[]> = {};
 
+    const comprehensiveItems: JournalEntry[] = [];
+    const specialItems: JournalEntry[] = [];
+
     for (const e of list) {
       (modeGroups[e.mode] ??= []).push(e);
       (actionGroups[e.action] ??= []).push(e);
@@ -2027,8 +2564,17 @@ export const mockApi = {
       const confKey = String(Math.min(5, Math.max(1, Math.round(e.confidence || 3))));
       (confGroups[confKey] ??= []).push(e);
 
+      const legacyMinute = isLegacyMinutePool(e.pool, e.mode);
       if (e.pool) {
-        (poolGroups[e.pool] ??= []).push(e);
+        const poolKey = legacyMinute ? `${e.pool} · 旧题池（含结果信息）` : e.pool;
+        (poolGroups[poolKey] ??= []).push(e);
+      }
+      if ((e.mode === 'daily' || e.mode === 'minute') && !legacyMinute) {
+        if (e.pool === 'all') {
+          comprehensiveItems.push(e);
+        } else {
+          specialItems.push(e);
+        }
       }
       if (e.sentimentPhase) {
         (phaseGroups[e.sentimentPhase] ??= []).push(e);
@@ -2053,19 +2599,23 @@ export const mockApi = {
       byMonth[k] = makeBucket(items);
     }
 
+    const emptyBucket = makeBucket([]);
     const calibration: CalibrationBucket[] = [1, 2, 3, 4, 5].map((lv) => {
-      const b = byConfidence[String(lv)] ?? { count: 0, evaluated: 0, correct: 0, accuracy: null };
+      const b = byConfidence[String(lv)] ?? emptyBucket;
       return {
+        ...b,
         confidence: lv,
-        count: b.count,
-        evaluated: b.evaluated,
-        correct: b.correct,
-        accuracy: b.accuracy,
       };
     });
 
+    const assessment: StatsAssessment = {
+      comprehensive: makeBucket(comprehensiveItems),
+      special: makeBucket(specialItems),
+    };
+
     return {
       total: makeBucket(list),
+      assessment,
       byMode,
       byAction,
       bySentiment,

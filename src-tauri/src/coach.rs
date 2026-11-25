@@ -2,7 +2,9 @@
 
 use crate::backend::Backend;
 use crate::engine::{Result, data_error};
-use crate::model::{CoachHistory, CoachResponse, CoachSettings, JournalEntry, Sentiment};
+use crate::model::{
+    CoachHistory, CoachResponse, CoachSettings, Counts, JournalEntry, Sentiment, Stats,
+};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -18,7 +20,10 @@ pub const SYSTEM_PROMPT: &str = "你是一位 A 股短线复盘教练，读者�
 2. 指出遗漏了哪些关键信息；\
 3. 评估这次结果里运气成分有多大（结论对但理由站不住、或理由合理但结果不好，都要说明）。\
 最后给出 1–2 条下次可以直接执行的改进。\
-不要推荐具体股票，不要预测未来行情。用简体中文、Markdown 格式回答，语言简洁具体。";
+不要推荐具体股票，不要预测未来行情。用简体中文、Markdown 格式回答，语言简洁具体。\
+只有某个分组的已评估样本 ≥ 30 时才能把它说成规律；样本不足时明确说‘样本太少，暂不下结论’。\
+样本达到 30 也不自动代表优于基准，必须结合 Wilson 区间、同批基准和 verdict。\
+正确率仅衡量方向判断，不代表交易收益；收盘后归因和实际结果不得当作判断时已知的依据。";
 
 /// 存取教练 API Key 的后端；正式环境用 macOS 钥匙串，测试用内存实现。
 pub trait CoachKeyStore: Send {
@@ -124,6 +129,48 @@ fn percent(value: Option<f64>) -> String {
     value.map_or_else(|| "无".into(), |value| format!("{value:.2}%"))
 }
 
+fn write_group(prompt: &mut String, label: &str, counts: &Counts) {
+    let rate = |value: Option<f64>| percent(value.map(|value| value * 100.));
+    let sample_note = if counts.evaluated < 30 {
+        "；样本不足：样本太少，暂不下结论"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        prompt,
+        "- {label}：已评估样本 {}（记录 {}），正确率 {}，95% Wilson 区间 [{}, {}]，同批基准 {}，verdict={}{}",
+        counts.evaluated,
+        counts.count,
+        rate(counts.accuracy),
+        rate(counts.ci_low),
+        rate(counts.ci_high),
+        rate(counts.baseline),
+        counts.verdict.as_deref().unwrap_or("不适用"),
+        sample_note
+    );
+}
+
+fn write_stats(prompt: &mut String, stats: &Stats) {
+    let _ = writeln!(prompt, "\n## 本次所选日志的统计（统一使用 v2 评分）");
+    write_group(prompt, "总计", &stats.total);
+    write_group(prompt, "综合评估", &stats.assessment.comprehensive);
+    write_group(prompt, "专项训练", &stats.assessment.special);
+    for (label, groups) in [
+        ("模式", &stats.by_mode),
+        ("操作", &stats.by_action),
+        ("情绪快照", &stats.by_sentiment),
+        ("信心", &stats.by_confidence),
+        ("题池", &stats.by_pool),
+        ("阶段", &stats.by_phase),
+        ("角色", &stats.by_role),
+        ("月份", &stats.by_month),
+    ] {
+        for (key, counts) in groups {
+            write_group(prompt, &format!("{label}/{key}"), counts);
+        }
+    }
+}
+
 fn snapshot_text(snapshot: &Sentiment) -> String {
     format!(
         "{} 涨停 {} 家、跌停 {} 家、炸板率 {}、最高 {} 板、昨日涨停今日平均 {}、成交额 {:.0} 亿",
@@ -176,13 +223,23 @@ impl Backend {
     }
 
     fn coach_prompt(&mut self, ids: &[i64]) -> Result<String> {
+        let entries = ids
+            .iter()
+            .map(|id| {
+                Ok((
+                    *id,
+                    self.local.entry_created_at(*id)?,
+                    self.local.entry(*id)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let stats = self.stats_for_entries(&entries)?;
         let mut prompt = format!("请复盘下面 {} 条训练记录：\n", ids.len());
-        for (index, id) in ids.iter().enumerate() {
-            let stored = self.local.entry(*id)?;
-            let created_at = self.local.entry_created_at(*id)?;
+        write_stats(&mut prompt, &stats);
+        for (index, (id, created_at, stored)) in entries.into_iter().enumerate() {
             let outcome = self.stored_outcome(&stored)?;
             let entry = JournalEntry {
-                id: *id,
+                id,
                 created_at,
                 stored,
                 outcome,
@@ -294,17 +351,28 @@ impl Backend {
             }
             let outcome = &entry.outcome;
             if outcome.available {
+                let (basis, comparison) = match input.mode.as_str() {
+                    "minute" => ("次日开盘比较收益", outcome.next_open_ret),
+                    "news" => ("当日涨跌幅", outcome.next_close_ret),
+                    _ => ("次日收盘比较收益", outcome.next_close_ret),
+                };
                 let _ = writeln!(
                     prompt,
-                    "- 实际结果：{} 收盘收益 {}，判断{}",
+                    "- 实际结果：{} {basis} {}，判断{}",
                     outcome.next_date.as_deref().unwrap_or("次日"),
-                    percent(outcome.next_close_ret),
+                    percent(comparison),
                     match outcome.correct {
                         Some(true) => "正确",
                         Some(false) => "错误",
                         None => "无法评估",
                     }
                 );
+                if let Some(threshold) = outcome.threshold_pct {
+                    let _ = writeln!(
+                        prompt,
+                        "- 评分口径：v2，看多需比较收益 > {threshold}% 才正确"
+                    );
+                }
             } else {
                 let _ = writeln!(prompt, "- 实际结果：暂无（数据未覆盖）");
             }

@@ -3,10 +3,13 @@ import type {
   BarPeriod,
   BoardType,
   ChartPeriod,
+  DailyQuizPool,
   JournalAction,
   JournalMode,
+  MinuteQuizPool,
   QuizPool,
   SentimentPhase,
+  StatVerdict,
   StockRole,
 } from '../api/types';
 
@@ -188,13 +191,194 @@ export const BOARD_LABELS: Record<BoardType, string> = {
   bse: '北交所',
 };
 
+export const DAILY_POOLS: DailyQuizPool[] = [
+  'all',
+  'limitup',
+  'broken',
+  'first_board',
+  'board2plus',
+];
+
+export const MINUTE_POOLS: MinuteQuizPool[] = [
+  'all',
+  'surge5',
+  'relay',
+  'relay_surge',
+];
+
+export const LEGACY_MINUTE_POOLS = new Set<string>([
+  'limitup',
+  'broken',
+  'first_board',
+  'board2plus',
+]);
+
 export const POOL_LABELS: Record<QuizPool, string> = {
   all: '全部股票',
   limitup: '当日涨停',
   broken: '当日炸板',
   first_board: '首板启动',
   board2plus: '连板 ≥ 2',
+  surge5: '冲高题（到 +5% 时出题）',
+  relay: '接力题（昨日涨停）',
+  relay_surge: '接力冲高',
 };
+
+export const POOL_SHORT_LABELS: Record<QuizPool, string> = {
+  all: '全部股票',
+  limitup: '当日涨停',
+  broken: '当日炸板',
+  first_board: '首板启动',
+  board2plus: '连板 ≥ 2',
+  surge5: '冲高题 (+5%)',
+  relay: '接力题 (昨涨停)',
+  relay_surge: '接力冲高',
+};
+
+export function isLegacyMinutePool(pool?: string | null, mode?: JournalMode | string): boolean {
+  if (!pool) return false;
+  return mode === 'minute' && LEGACY_MINUTE_POOLS.has(pool);
+}
+
+export function isLegacyPoolKey(key: string): boolean {
+  if (!key) return false;
+  return (
+    key === 'legacy' ||
+    key.startsWith('legacy_') ||
+    key.startsWith('legacy:') ||
+    key.endsWith('_legacy') ||
+    key.includes('旧题池')
+  );
+}
+
+export function formatPoolLabel(key: string, opts?: { short?: boolean; mode?: JournalMode | string }): string {
+  const dict = opts?.short ? POOL_SHORT_LABELS : POOL_LABELS;
+  if (key in dict) {
+    const base = dict[key as QuizPool];
+    return isLegacyMinutePool(key, opts?.mode) ? `${base} · 旧题池（含结果信息）` : base;
+  }
+  const legacySuffixMatch = key.match(/^([a-z0-9_]+)\s*·\s*旧题池（含结果信息）$/i);
+  if (legacySuffixMatch) {
+    const raw = legacySuffixMatch[1];
+    const base = raw in dict ? dict[raw as QuizPool] : raw;
+    return `${base} · 旧题池（含结果信息）`;
+  }
+  if (key.startsWith('legacy_') || key.startsWith('legacy:')) {
+    const raw = key.slice(7);
+    const base = raw in dict ? dict[raw as QuizPool] : raw;
+    return `${base} · 旧题池（含结果信息）`;
+  }
+  if (key.endsWith('_legacy')) {
+    const raw = key.slice(0, -7);
+    const base = raw in dict ? dict[raw as QuizPool] : raw;
+    return `${base} · 旧题池（含结果信息）`;
+  }
+  if (key === 'legacy' || key.includes('旧题池')) {
+    return key.includes('旧题池') ? key : '旧题池（含结果信息）';
+  }
+  return key;
+}
+
+export const DEFAULT_THRESHOLD_PCT = 0.5;
+
+export function formatThresholdRule(thresholdPct?: number | null): string {
+  const th = typeof thresholdPct === 'number' && !Number.isNaN(thresholdPct)
+    ? thresholdPct
+    : DEFAULT_THRESHOLD_PCT;
+  return `看多需次日涨超 ${th}% 才算对`;
+}
+
+export function formatScoringDiffNote(params?: {
+  correct?: boolean | null;
+  legacyCorrect?: boolean | null;
+  thresholdPct?: number | null;
+} | null): string | null {
+  if (!params) return null;
+  const { correct, legacyCorrect, thresholdPct } = params;
+  if (typeof correct !== 'boolean' || typeof legacyCorrect !== 'boolean') return null;
+  if (correct === legacyCorrect) return null;
+  const th =
+    typeof thresholdPct === 'number' && !Number.isNaN(thresholdPct)
+      ? thresholdPct
+      : DEFAULT_THRESHOLD_PCT;
+  return `旧口径：${legacyCorrect ? '对' : '错'} → 新口径（${th}% 门槛）：${correct ? '对' : '错'}`;
+}
+
+export const VERDICT_LABELS: Record<StatVerdict, string> = {
+  insufficient: '样本不足',
+  better: '显著优于基准',
+  worse: '不如基准',
+  unclear: '尚不确定',
+};
+
+export const VERDICT_SHORT_LABELS: Record<StatVerdict, string> = {
+  insufficient: '样本不足',
+  better: '显著优于',
+  worse: '不如基准',
+  unclear: '尚不确定',
+};
+
+export function verdictBadgeClass(verdict?: StatVerdict | null): string {
+  switch (verdict) {
+    case 'better':
+      return 'badge-up';
+    case 'worse':
+      return 'badge-down';
+    case 'unclear':
+      return 'badge-warn';
+    case 'insufficient':
+    default:
+      return 'badge-muted';
+  }
+}
+
+export function formatRatioPct(val: number | null | undefined, digits = 1): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  return `${(val * 100).toFixed(digits)}%`;
+}
+
+export function formatEdgeRatioPct(val: number | null | undefined, digits = 1): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  const pct = val * 100;
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(digits)}%`;
+}
+
+export function formatCiRange(
+  ciLow: number | null | undefined,
+  ciHigh: number | null | undefined,
+  digits = 1
+): string {
+  if (
+    ciLow === null ||
+    ciLow === undefined ||
+    ciHigh === null ||
+    ciHigh === undefined ||
+    Number.isNaN(ciLow) ||
+    Number.isNaN(ciHigh)
+  ) {
+    return '--';
+  }
+  return `${(ciLow * 100).toFixed(digits)}%–${(ciHigh * 100).toFixed(digits)}%`;
+}
+
+export function formatCiHalfWidth(
+  ciLow: number | null | undefined,
+  ciHigh: number | null | undefined,
+  digits = 1
+): string {
+  if (
+    ciLow === null ||
+    ciLow === undefined ||
+    ciHigh === null ||
+    ciHigh === undefined ||
+    Number.isNaN(ciLow) ||
+    Number.isNaN(ciHigh)
+  ) {
+    return '--';
+  }
+  return `±${(((ciHigh - ciLow) / 2) * 100).toFixed(digits)}%`;
+}
 
 export const MODE_LABELS: Record<JournalMode, string> = {
   daily: '日线盲测',

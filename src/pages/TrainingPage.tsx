@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { Marked } from 'marked';
 import {
   AlertTriangle,
-  Award,
   BookMarked,
   BookOpen,
   Calendar,
@@ -34,6 +33,7 @@ import type {
   QuizPool,
   SentimentDay,
   SentimentPhase,
+  StatBucket,
   StockRole,
   ThemeMode,
   TrainingData,
@@ -50,19 +50,27 @@ import {
 import { TopProgressBar } from '../components/UiPrimitives';
 import {
   ACTION_LABELS,
+  MINUTE_POOLS,
   PHASE_LABELS,
   PHASE_ORDER,
-  POOL_LABELS,
+  POOL_SHORT_LABELS,
   ROLE_LABELS,
+  VERDICT_SHORT_LABELS,
   actionBadgeClass,
   formatAmount,
+  formatCiRange,
+  formatEdgeRatioPct,
   formatPct,
+  formatPoolLabel,
   formatRatePct,
+  formatRatioPct,
+  isLegacyMinutePool,
   normalizeRateRatio,
   pctColorClass,
   phaseBadgeClass,
   roleBadgeClass,
   shiftCalendarDays,
+  verdictBadgeClass,
 } from '../utils/format';
 
 // ==================== Parse docs/guide/training.md VERBATIM ====================
@@ -564,21 +572,20 @@ export function TrainingPage({
     onStartLeaderReplay(leader.code, leader.name, leader.dayBeforeFirstBoard);
   };
 
-  // ========== Stage 3 Computed Values ==========
-  const s3Total = stage3Stats?.total;
-  const s3Count = s3Total?.count ?? 0;
-  const s3Evaluated = s3Total?.evaluated ?? 0;
-  const s3AccPct = s3Total && s3Total.evaluated > 0 ? (s3Total.accuracy ?? 0) * 100 : 0;
+  // ========== Shared v0.5 Pass Helpers ==========
+  const compBucket = allStats?.assessment?.comprehensive ?? null;
+  const isPassBetter100 = (b: StatBucket | null | undefined): boolean =>
+    Boolean(b && b.evaluated >= 100 && b.verdict === 'better');
 
-  const s3Conf = useMemo(() => {
-    const byC = stage3Stats?.byConfidence ?? {};
+  const computeConfidenceCheck = (byC?: Record<string, StatBucket>) => {
     const agg = (keys: string[]) => {
       let ev = 0;
       let cor = 0;
       for (const k of keys) {
-        if (byC[k]) {
-          ev += byC[k].evaluated;
-          cor += byC[k].correct;
+        const bucket = byC?.[k];
+        if (bucket) {
+          ev += bucket.evaluated;
+          cor += bucket.correct;
         }
       }
       return { ev, cor, acc: ev > 0 ? cor / ev : null };
@@ -587,16 +594,65 @@ export function TrainingPage({
     const low = agg(['1', '2']);
     const ok = high.ev > 0 && low.ev > 0 && (high.acc ?? 0) > (low.acc ?? 0);
     return { high, low, ok };
-  }, [stage3Stats]);
+  };
 
-  const stage3CountOk = s3Count >= 100;
-  const stage3AccOk = s3Evaluated > 0 && s3AccPct >= 55;
-  const stage3Passed = stage3CountOk && stage3AccOk && s3Conf.ok;
+  // ========== Stage 3 Computed Values (v0.5: 综合或该题池 verdict=better 且样本 >= 100 + 高信心更准) ==========
+  const s3Total = stage3Stats?.total ?? null;
+  const s3Evaluated = s3Total?.evaluated ?? 0;
+  const compEvaluated = compBucket?.evaluated ?? 0;
+  const s3BestEvaluated = Math.max(s3Evaluated, compEvaluated);
+  const s3CompBetter100 = isPassBetter100(compBucket);
+  const s3PoolBetter100 = isPassBetter100(s3Total);
+  const stage3StatOk = s3CompBetter100 || s3PoolBetter100;
+  const stage3SampleOk = s3BestEvaluated >= 100;
 
-  // ========== Stage 4 Computed Values + Advantage Scenario (byPhase × byPool) ==========
-  const s4Total = stage4Stats?.total;
-  const s4Count = s4Total?.count ?? 0;
-  const s4AccPct = s4Total && s4Total.evaluated > 0 ? (s4Total.accuracy ?? 0) * 100 : 0;
+  const s3Conf = useMemo(
+    () => computeConfidenceCheck(stage3Stats?.byConfidence),
+    [stage3Stats]
+  );
+  const stage3Passed = stage3StatOk && s3Conf.ok;
+
+  // ========== Stage 4 Computed Values (v0.5: 综合或分时题池 verdict=better 且样本 >= 100 + 高信心更准) ==========
+  const s4ValidMinuteBuckets = useMemo(() => {
+    const byPool = stage4Stats?.byPool ?? {};
+    return MINUTE_POOLS.map((pool) => ({
+      pool,
+      bucket: byPool[pool] ?? null,
+    })).filter((x): x is { pool: (typeof MINUTE_POOLS)[number]; bucket: StatBucket } =>
+      Boolean(x.bucket)
+    );
+  }, [stage4Stats]);
+
+  const s4SpecialBucket = stage4Stats?.assessment?.special ?? null;
+  const s4BestMinutePool = useMemo(() => {
+    if (s4ValidMinuteBuckets.length === 0) return null;
+    return [...s4ValidMinuteBuckets].sort((a, b) => {
+      const aPass = isPassBetter100(a.bucket) ? 1 : 0;
+      const bPass = isPassBetter100(b.bucket) ? 1 : 0;
+      if (bPass !== aPass) return bPass - aPass;
+      return b.bucket.evaluated - a.bucket.evaluated;
+    })[0];
+  }, [s4ValidMinuteBuckets]);
+
+  const s4ValidEvaluated =
+    (stage4Stats?.assessment?.comprehensive?.evaluated ?? 0) +
+    (stage4Stats?.assessment?.special?.evaluated ?? 0);
+  const s4PoolEvaluated = Math.max(
+    s4SpecialBucket?.evaluated ?? 0,
+    s4BestMinutePool?.bucket.evaluated ?? 0,
+    s4ValidEvaluated
+  );
+  const s4BestEvaluated = Math.max(s4PoolEvaluated, compEvaluated);
+  const s4PoolBetter100 =
+    s4ValidMinuteBuckets.some((x) => isPassBetter100(x.bucket)) ||
+    isPassBetter100(s4SpecialBucket);
+  const s4CompBetter100 = isPassBetter100(compBucket);
+  const stage4StatOk = s4CompBetter100 || s4PoolBetter100;
+  const stage4SampleOk = s4BestEvaluated >= 100;
+  const s4Conf = useMemo(
+    () => computeConfidenceCheck(stage4Stats?.byConfidence),
+    [stage4Stats]
+  );
 
   const advantageMatrix = useMemo(() => {
     const map = new Map<
@@ -605,6 +661,7 @@ export function TrainingPage({
     >();
     for (const e of journalEntries) {
       if (!e.sentimentPhase || !e.pool) continue;
+      if (isLegacyMinutePool(e.pool, e.mode)) continue;
       const key = `${e.sentimentPhase}__${e.pool}`;
       let cell = map.get(key);
       if (!cell) {
@@ -648,7 +705,7 @@ export function TrainingPage({
     { key: 'simMonthDone' as const, label: '同花顺模拟盘按纪律执行满一个月', checked: Boolean(stage4Disc.simMonthDone) },
   ];
   const stage4DiscDone = stage4DisciplineItems.every((i) => i.checked);
-  const stage4Passed = s4Count >= 50 && Boolean(advantageMatrix.bestQualified) && stage4DiscDone;
+  const stage4Passed = stage4StatOk && s4Conf.ok && stage4DiscDone;
 
   const toggleStage4Disc = (key: 'positionLimit' | 'stopLossRule' | 'onlyAdvantageSetup' | 'simMonthDone') => {
     const nextStage4 = {
@@ -691,13 +748,13 @@ export function TrainingPage({
     {
       num: 3 as const,
       shortTitle: '日线盲测',
-      progress: `${s3Count}/100 笔`,
+      progress: `${s3BestEvaluated}/100 笔`,
       passed: stage3Passed,
     },
     {
       num: 4 as const,
       shortTitle: '分时与模拟盘',
-      progress: `${s4Count}/50 笔`,
+      progress: `${s4BestEvaluated}/100 笔`,
       passed: stage4Passed,
     },
   ];
@@ -1426,7 +1483,7 @@ export function TrainingPage({
           {activeStage === 3 && (
             <section class="training-stage-panel" data-testid="stage-panel-3">
               <div class="stage-header-bar">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <Target size={16} strokeWidth={1.9} class="text-accent" />
                   <h2 class="stage-heading">{doc.stages[3].heading}</h2>
                   {stage3Passed ? (
@@ -1435,26 +1492,46 @@ export function TrainingPage({
                       已过关
                     </span>
                   ) : (
-                    <span class="badge badge-muted">三项全达标即过关</span>
+                    <span class="badge badge-muted">
+                      过关条件：综合或涨停池显著优于基准（样本 ≥ 100）且高信心更准
+                    </span>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  data-testid="start-stage3-btn"
-                  onClick={() =>
-                    onStartTrainingBlind({
-                      mode: 'daily',
-                      pool: 'limitup',
-                      maxSteps: 20,
-                      tags: ['stage3'],
-                    })
-                  }
-                >
-                  <Play size={12} strokeWidth={2.2} fill="currentColor" />
-                  开始阶段 3 训练（涨停池 · 20步）
-                </button>
+                <div style={{ display: 'inline-flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    data-testid="start-stage3-btn"
+                    onClick={() =>
+                      onStartTrainingBlind({
+                        mode: 'daily',
+                        pool: 'limitup',
+                        maxSteps: 20,
+                        tags: ['stage3'],
+                      })
+                    }
+                  >
+                    <Play size={12} strokeWidth={2.2} fill="currentColor" />
+                    涨停池训练（20步）
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-active"
+                    data-testid="start-stage3-all-btn"
+                    onClick={() =>
+                      onStartTrainingBlind({
+                        mode: 'daily',
+                        pool: 'all',
+                        maxSteps: 20,
+                        tags: ['stage3'],
+                      })
+                    }
+                  >
+                    <Play size={12} strokeWidth={2.2} fill="currentColor" />
+                    综合盲测（全部池）
+                  </button>
+                </div>
               </div>
 
               <div class="training-guide-card">
@@ -1468,42 +1545,62 @@ export function TrainingPage({
                 />
               </div>
 
-              {/* Stage 3 KPIs + Confidence comparison */}
-              <div class="kpi-row">
+              {/* Stage 3 v0.5 Pass Check KPIs */}
+              <div class="kpi-row" data-testid="stage3-pass-kpis">
                 <div class="kpi-box">
                   <div class="lbl">
-                    <span>涨停池日线判断数</span>
-                    <span class={`badge ${stage3CountOk ? 'badge-up' : 'badge-muted'}`}>
-                      {stage3CountOk ? '已达标' : '目标 ≥ 100'}
+                    <span>样本量达标（综合或涨停池）</span>
+                    <span class={`badge ${stage3SampleOk ? 'badge-up' : 'badge-muted'}`}>
+                      {stage3SampleOk ? '已达标' : '目标 ≥ 100'}
                     </span>
                   </div>
-                  <div class="val">{s3Count}</div>
+                  <div class="val">{s3BestEvaluated}</div>
                   <div class="bar-track" style={{ margin: '6px 0' }}>
                     <div
-                      class={`bar-fill ${stage3CountOk ? 'good' : 'mid'}`}
-                      style={{ width: `${Math.min(100, (s3Count / 100) * 100)}%` }}
+                      class={`bar-fill ${stage3SampleOk ? 'good' : 'mid'}`}
+                      style={{ width: `${Math.min(100, (s3BestEvaluated / 100) * 100)}%` }}
                     />
                   </div>
-                  <div class="sub num">已评估 {s3Evaluated} 笔 · 正确 {s3Total?.correct ?? 0} 笔</div>
+                  <div class="sub num">
+                    涨停池 {s3Evaluated}/100 · 综合评估 {compEvaluated}/100
+                  </div>
                 </div>
 
-                <div class="kpi-box">
+                <div class="kpi-box" data-testid="stage3-verdict-box">
                   <div class="lbl">
-                    <span>涨停池日线正确率</span>
-                    <span class={`badge ${stage3AccOk ? 'badge-up' : 'badge-muted'}`}>
-                      {stage3AccOk ? '已达标' : '目标 ≥ 55%'}
+                    <span>显著优于基准（verdict = better）</span>
+                    <span class={`badge ${stage3StatOk ? 'badge-up' : 'badge-warn'}`}>
+                      {stage3StatOk
+                        ? '已达标'
+                        : s3Total?.verdict === 'better' || compBucket?.verdict === 'better'
+                        ? '已显著，补足100笔'
+                        : '未达标'}
                     </span>
                   </div>
-                  <div class={`val ${stage3AccOk ? 'text-up' : 'text-primary'}`}>
-                    {s3Evaluated > 0 ? `${s3AccPct.toFixed(1)}%` : '--'}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '6px' }} class="num">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', fontSize: '12px' }}>
+                      <span class="text-secondary">
+                        涨停池：<b class="text-bright">{formatRatioPct(s3Total?.accuracy)}</b>{' '}
+                        <span class="text-muted">vs 基 {formatRatioPct(s3Total?.baseline)}</span>
+                      </span>
+                      <span class={`badge ${verdictBadgeClass(s3Total?.verdict)}`}>
+                        {s3Total?.verdict ? VERDICT_SHORT_LABELS[s3Total.verdict] : '样本不足'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', fontSize: '12px' }}>
+                      <span class="text-secondary">
+                        综合评估：<b class="text-bright">{formatRatioPct(compBucket?.accuracy)}</b>{' '}
+                        <span class="text-muted">vs 基 {formatRatioPct(compBucket?.baseline)}</span>
+                      </span>
+                      <span class={`badge ${verdictBadgeClass(compBucket?.verdict)}`}>
+                        {compBucket?.verdict ? VERDICT_SHORT_LABELS[compBucket.verdict] : '样本不足'}
+                      </span>
+                    </div>
                   </div>
-                  <div class="bar-track" style={{ margin: '6px 0' }}>
-                    <div
-                      class={`bar-fill ${stage3AccOk ? 'good' : s3AccPct >= 45 ? 'mid' : 'low'}`}
-                      style={{ width: `${Math.min(100, s3AccPct)}%` }}
-                    />
+                  <div class="sub num" style={{ marginTop: '4px' }}>
+                    涨停池区间 {formatCiRange(s3Total?.ciLow, s3Total?.ciHigh)} · 综合区间{' '}
+                    {formatCiRange(compBucket?.ciLow, compBucket?.ciHigh)}
                   </div>
-                  <div class="sub">统计口径：mode=daily, pool=limitup</div>
                 </div>
 
                 <div class="kpi-box">
@@ -1538,7 +1635,7 @@ export function TrainingPage({
           {activeStage === 4 && (
             <section class="training-stage-panel" data-testid="stage-panel-4">
               <div class="stage-header-bar">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <TrendingUp size={16} strokeWidth={1.9} class="text-board" />
                   <h2 class="stage-heading">{doc.stages[4].heading}</h2>
                   {stage4Passed ? (
@@ -1547,7 +1644,9 @@ export function TrainingPage({
                       已过关
                     </span>
                   ) : (
-                    <span class="badge badge-muted num">分时判断 {s4Count} / 50</span>
+                    <span class="badge badge-muted num">
+                      过关条件：综合或分时池 verdict=better（≥100笔）+ 高信心更准 + 模拟盘纪律
+                    </span>
                   )}
                 </div>
 
@@ -1555,34 +1654,50 @@ export function TrainingPage({
                   <button
                     type="button"
                     class="btn btn-primary"
-                    data-testid="start-stage4-broken-btn"
+                    data-testid="start-stage4-surge5-btn"
                     onClick={() =>
                       onStartTrainingBlind({
                         mode: 'minute',
-                        pool: 'broken',
+                        pool: 'surge5',
                         maxSteps: 240,
                         tags: ['stage4'],
                       })
                     }
                   >
                     <Play size={12} strokeWidth={2.2} fill="currentColor" />
-                    炸板分时训练
+                    冲高题训练（+5% 出题）
                   </button>
                   <button
                     type="button"
                     class="btn btn-active"
-                    data-testid="start-stage4-firstboard-btn"
+                    data-testid="start-stage4-relay-btn"
                     onClick={() =>
                       onStartTrainingBlind({
                         mode: 'minute',
-                        pool: 'first_board',
+                        pool: 'relay',
                         maxSteps: 240,
                         tags: ['stage4'],
                       })
                     }
                   >
                     <Play size={12} strokeWidth={2.2} fill="currentColor" />
-                    首板分时训练
+                    接力题训练（昨日涨停）
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    data-testid="start-stage4-relaysurge-btn"
+                    onClick={() =>
+                      onStartTrainingBlind({
+                        mode: 'minute',
+                        pool: 'relay_surge',
+                        maxSteps: 240,
+                        tags: ['stage4'],
+                      })
+                    }
+                  >
+                    <Play size={12} strokeWidth={2.2} fill="currentColor" />
+                    接力冲高
                   </button>
                 </div>
               </div>
@@ -1598,38 +1713,108 @@ export function TrainingPage({
                 />
               </div>
 
-              {/* Stage 4 KPIs */}
-              <div class="kpi-row">
+              {/* Stage 4 v0.5 Pass Check KPIs */}
+              <div class="kpi-row" data-testid="stage4-pass-kpis">
                 <div class="kpi-box">
                   <div class="lbl">
-                    <span>分时盲测判断数</span>
-                    <span class={`badge ${s4Count >= 50 ? 'badge-up' : 'badge-muted'}`}>
-                      {s4Count >= 50 ? '已达标' : '目标 ≥ 50'}
+                    <span>样本量达标（综合或分时池）</span>
+                    <span class={`badge ${stage4SampleOk ? 'badge-up' : 'badge-muted'}`}>
+                      {stage4SampleOk ? '已达标' : '目标 ≥ 100'}
                     </span>
                   </div>
-                  <div class="val">{s4Count}</div>
+                  <div class="val">{s4BestEvaluated}</div>
                   <div class="bar-track" style={{ margin: '6px 0' }}>
                     <div
-                      class={`bar-fill ${s4Count >= 50 ? 'good' : 'mid'}`}
-                      style={{ width: `${Math.min(100, (s4Count / 50) * 100)}%` }}
+                      class={`bar-fill ${stage4SampleOk ? 'good' : 'mid'}`}
+                      style={{ width: `${Math.min(100, (s4BestEvaluated / 100) * 100)}%` }}
                     />
                   </div>
                   <div class="sub num">
-                    已评估 {s4Total?.evaluated ?? 0} 笔 · 正确 {s4Total?.correct ?? 0} 笔
+                    冲高 {stage4Stats?.byPool?.surge5?.evaluated ?? 0} · 接力{' '}
+                    {stage4Stats?.byPool?.relay?.evaluated ?? 0} · 接力冲高{' '}
+                    {stage4Stats?.byPool?.relay_surge?.evaluated ?? 0} · 综合 {compEvaluated}
+                  </div>
+                </div>
+
+                <div class="kpi-box" data-testid="stage4-verdict-box">
+                  <div class="lbl">
+                    <span>显著优于基准（verdict = better）</span>
+                    <span class={`badge ${stage4StatOk ? 'badge-up' : 'badge-warn'}`}>
+                      {stage4StatOk
+                        ? '已达标'
+                        : s4SpecialBucket?.verdict === 'better' || compBucket?.verdict === 'better'
+                        ? '已显著，补足100笔'
+                        : '未达标'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '6px' }} class="num">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', fontSize: '12px' }}>
+                      <span class="text-secondary">
+                        {s4BestMinutePool ? POOL_SHORT_LABELS[s4BestMinutePool.pool] : '分时池'}：
+                        <b class="text-bright">
+                          {formatRatioPct(
+                            s4BestMinutePool?.bucket.accuracy ?? s4SpecialBucket?.accuracy
+                          )}
+                        </b>{' '}
+                        <span class="text-muted">
+                          vs 基{' '}
+                          {formatRatioPct(
+                            s4BestMinutePool?.bucket.baseline ?? s4SpecialBucket?.baseline
+                          )}
+                        </span>
+                      </span>
+                      <span
+                        class={`badge ${verdictBadgeClass(
+                          s4BestMinutePool?.bucket.verdict ?? s4SpecialBucket?.verdict
+                        )}`}
+                      >
+                        {VERDICT_SHORT_LABELS[
+                          s4BestMinutePool?.bucket.verdict ??
+                            s4SpecialBucket?.verdict ??
+                            'insufficient'
+                        ]}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', fontSize: '12px' }}>
+                      <span class="text-secondary">
+                        综合评估：<b class="text-bright">{formatRatioPct(compBucket?.accuracy)}</b>{' '}
+                        <span class="text-muted">vs 基 {formatRatioPct(compBucket?.baseline)}</span>
+                      </span>
+                      <span class={`badge ${verdictBadgeClass(compBucket?.verdict)}`}>
+                        {VERDICT_SHORT_LABELS[compBucket?.verdict ?? 'insufficient']}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="sub num" style={{ marginTop: '4px' }}>
+                    {s4BestMinutePool
+                      ? `${POOL_SHORT_LABELS[s4BestMinutePool.pool]}超出 ${formatEdgeRatioPct(
+                          s4BestMinutePool.bucket.edge
+                        )} · 区间 ${formatCiRange(
+                          s4BestMinutePool.bucket.ciLow,
+                          s4BestMinutePool.bucket.ciHigh
+                        )}`
+                      : `分时已评 ${s4ValidEvaluated} 笔（旧题池不计入）`}
                   </div>
                 </div>
 
                 <div class="kpi-box">
                   <div class="lbl">
-                    <span>分时盲测正确率</span>
-                    <Award size={14} strokeWidth={1.7} />
+                    <span>信心校准（4–5分 vs 1–2分）</span>
+                    <span class={`badge ${s4Conf.ok ? 'badge-up' : 'badge-warn'}`}>
+                      {s4Conf.ok ? '已达标' : '高信心需更准'}
+                    </span>
                   </div>
-                  <div class={`val ${s4AccPct >= 55 ? 'text-up' : 'text-primary'}`}>
-                    {s4Total && s4Total.evaluated > 0 ? `${s4AccPct.toFixed(1)}%` : '--'}
+                  <div class="val" style={{ fontSize: '19px' }}>
+                    <span class="text-up">
+                      {s4Conf.high.ev > 0 ? `${((s4Conf.high.acc ?? 0) * 100).toFixed(1)}%` : '--'}
+                    </span>
+                    <span class="text-muted"> vs </span>
+                    <span class="text-secondary">
+                      {s4Conf.low.ev > 0 ? `${((s4Conf.low.acc ?? 0) * 100).toFixed(1)}%` : '--'}
+                    </span>
                   </div>
                   <div class="sub num">
-                    炸板池 {stage4Stats?.byPool?.broken?.count ?? 0} 笔 · 首板池{' '}
-                    {stage4Stats?.byPool?.first_board?.count ?? 0} 笔
+                    高信心 {s4Conf.high.cor}/{s4Conf.high.ev} · 低信心 {s4Conf.low.cor}/{s4Conf.low.ev}
                   </div>
                 </div>
               </div>
@@ -1644,7 +1829,7 @@ export function TrainingPage({
                         你的优势场景（情绪阶段 × 出题池）
                       </h4>
                       <div class="text-muted" style={{ fontSize: '11px' }}>
-                        从 byPhase × byPool 找出正确率最高且样本 ≥ 20 的组合
+                        从 byPhase × byPool 找出正确率最高且样本 ≥ 20 的组合（已自动排除旧分时题池）
                       </div>
                     </div>
                   </div>
@@ -1657,7 +1842,8 @@ export function TrainingPage({
                         </span>
                         <span class="text-muted">×</span>
                         <span class="badge badge-accent">
-                          {POOL_LABELS[advantageMatrix.bestQualified.pool]}
+                          {POOL_SHORT_LABELS[advantageMatrix.bestQualified.pool] ??
+                            formatPoolLabel(advantageMatrix.bestQualified.pool, { short: true })}
                         </span>
                         <span class="advantage-acc num text-up">
                           {(advantageMatrix.bestQualified.accuracy * 100).toFixed(1)}%
@@ -1668,7 +1854,7 @@ export function TrainingPage({
                         </span>
                       </div>
                       <div class="advantage-callout-tip">
-                        <strong>到模拟盘只做这一类</strong> —— 这是你目前样本充足（≥20）且胜率最高的场景组合，请严格围绕它执行模拟盘。
+                        <strong>到模拟盘只做这一类</strong> —— 这是你目前样本充足（≥20）且正确率最高的场景组合，请严格围绕它执行模拟盘。
                       </div>
                     </div>
                   ) : (
@@ -1677,7 +1863,8 @@ export function TrainingPage({
                       <span>
                         {advantageMatrix.topCandidate
                           ? `当前最高频组合为「${PHASE_LABELS[advantageMatrix.topCandidate.phase]} × ${
-                              POOL_LABELS[advantageMatrix.topCandidate.pool]
+                              POOL_SHORT_LABELS[advantageMatrix.topCandidate.pool] ??
+                              formatPoolLabel(advantageMatrix.topCandidate.pool, { short: true })
                             }」（${advantageMatrix.topCandidate.count}/20 笔，正确率 ${(
                               advantageMatrix.topCandidate.accuracy * 100
                             ).toFixed(1)}%），继续在盲测中打上情绪标签以解锁 ≥20 样本的优势场景。`
@@ -1694,7 +1881,7 @@ export function TrainingPage({
                             <th>情绪 \ 池</th>
                             {advantageMatrix.poolsUsed.map((pool) => (
                               <th key={pool} class="td-right">
-                                {POOL_LABELS[pool]}
+                                {POOL_SHORT_LABELS[pool] ?? formatPoolLabel(pool, { short: true })}
                               </th>
                             ))}
                           </tr>

@@ -63,6 +63,7 @@ import {
   isIntradayPeriod,
   msToShanghaiDate,
   msToShanghaiTime,
+  parseEndParamToMs,
   shanghaiToMs,
   shiftCalendarDays,
 } from './utils/format';
@@ -97,6 +98,72 @@ function buildHigherPeriodDays(days: string[], period: '1w' | '1M'): string[] {
     map.set(key, d);
   }
   return Array.from(map.values());
+}
+
+/** Synthesize today's intraday forming daily bar strictly from 1m bars <= cursorTime (never EOD) */
+function buildFormingDailyBar(
+  date: string,
+  minuteBars: Bar[],
+  preClose?: number
+): Bar | null {
+  const dayBars = minuteBars.filter((b) => msToShanghaiDate(b.t) === date);
+  if (dayBars.length === 0) return null;
+  let high = dayBars[0].high;
+  let low = dayBars[0].low;
+  let volume = 0;
+  let amount = 0;
+  for (const b of dayBars) {
+    if (b.high > high) high = b.high;
+    if (b.low < low) low = b.low;
+    volume += b.volume;
+    amount += b.amount;
+  }
+  return {
+    t: shanghaiToMs(date, '15:00'),
+    open: dayBars[0].open,
+    high,
+    low,
+    close: dayBars[dayBars.length - 1].close,
+    volume,
+    amount,
+    preClose,
+    isLimitUp: false,
+    board: 0,
+  };
+}
+
+function mergeMinuteIntoFormingBar(
+  prev: Bar | null | undefined,
+  date: string,
+  bar: Bar,
+  preClose?: number
+): Bar {
+  const targetTs = shanghaiToMs(date, '15:00');
+  const barDate = msToShanghaiDate(bar.t);
+  if (!prev || barDate !== date || prev.t !== targetTs) {
+    return {
+      t: targetTs,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+      amount: bar.amount,
+      preClose: preClose ?? prev?.preClose,
+      isLimitUp: false,
+      board: 0,
+    };
+  }
+  return {
+    ...prev,
+    high: Math.max(prev.high, bar.high),
+    low: Math.min(prev.low, bar.low),
+    close: bar.close,
+    volume: prev.volume + bar.volume,
+    amount: prev.amount + bar.amount,
+    isLimitUp: false,
+    board: 0,
+  };
 }
 
 function createDefaultPanes(): ChartPaneConfig[] {
@@ -197,6 +264,7 @@ export default function App() {
 
   // Bar Replay & Blind Test sessions
   const [replay, setReplay] = useState<ReplaySession | null>(null);
+  const [replayFormingBar, setReplayFormingBar] = useState<Bar | null>(null);
   const [blind, setBlind] = useState<BlindSession | null>(null);
   const [blindConfidence, setBlindConfidence] = useState<number>(3);
   const [blindPhase, setBlindPhase] = useState<SentimentPhase | undefined>(undefined);
@@ -419,11 +487,24 @@ export default function App() {
     (replay?.phase === 'active' &&
       isIntradayPeriod(replay.period) &&
       (replay.cursorTime ?? '15:00') < '15:00') ||
-      (blind && blind.mode === 'minute' && (blind.cursorTime ?? '15:00') < '15:00')
+      (blind &&
+        blind.mode === 'minute' &&
+        (!blind.revealed || (blind.cursorTime ?? '15:00') < '15:00'))
   );
 
   const isBlindHidden = Boolean(blind && !blind.revealed);
   const coachReady = Boolean(settings.coach?.enabled && coachHasKey);
+
+  // Never leak the active unrevealed blind session's stock/date/outcomes via BottomPanel or StatsPage
+  const visibleJournalEntries = useMemo(() => {
+    if (!isBlindHidden || !blind) return journalEntries;
+    const hiddenMistakeId = blind.mistakeReview?.entryId;
+    return journalEntries.filter(
+      (e) =>
+        (!e.quizId || e.quizId !== blind.quizId) &&
+        (hiddenMistakeId === undefined || e.id !== hiddenMistakeId)
+    );
+  }, [journalEntries, isBlindHidden, blind]);
 
   // Resolve blind-tested stock's themes (plates.name only before reveal; hidden if hideThemes=true; full reasons on reveal)
   useEffect(() => {
@@ -689,17 +770,37 @@ export default function App() {
           return;
         }
         const first = timeline[0];
-        // Fetch current bar at cursorEnd (strictly <= first.end!) to get exact starting close price
-        const resp = await backend.getBars({
-          code,
-          period: chartPeriodToBackend(period),
-          end: first.end,
-          limit: 2,
-          adjust: activePane.adjust,
-        });
+        const isIntradayReplay = isIntradayPeriod(period);
+        // Fetch current bar(s) strictly <= first.end to get exact starting close & intraday forming bar
+        const [resp, preDayInfo, prevDay] = await Promise.all([
+          backend.getBars({
+            code,
+            period: chartPeriodToBackend(period),
+            end: first.end,
+            limit: isIntradayReplay ? 250 : 2,
+            adjust: activePane.adjust,
+          }),
+          isIntradayReplay
+            ? backend.getDayInfo(code, first.date).catch(() => null)
+            : Promise.resolve(null),
+          isIntradayReplay
+            ? resolvePrevTradingDay(first.date).catch(() => shiftCalendarDays(first.date, -1))
+            : Promise.resolve(null),
+        ]);
         if (seq !== replaySwitchSeqRef.current) return;
-        const curBar = resp.bars[resp.bars.length - 1];
+        const firstMaxMs = parseEndParamToMs(first.end);
+        const safeBars = resp.bars.filter((b) => b.t <= firstMaxMs);
+        const curBar = safeBars[safeBars.length - 1];
         const lastClose = curBar?.close ?? opts?.fallbackClose ?? 0;
+
+        if (prevDay) {
+          setPrevTradingDayCache((c) => ({ ...c, [first.date]: prevDay }));
+        }
+        setReplayFormingBar(
+          isIntradayReplay
+            ? buildFormingDailyBar(first.date, safeBars, preDayInfo?.preClose)
+            : null
+        );
 
         setBlind(null);
         setView('chart');
@@ -762,6 +863,7 @@ export default function App() {
   const handleToggleReplay = () => {
     if (replay) {
       setReplay(null);
+      setReplayFormingBar(null);
       bumpPaneReload(activePane.id);
       return;
     }
@@ -811,7 +913,9 @@ export default function App() {
         limit: 2,
         adjust: activePane.adjust,
       });
-      const newBar = resp.bars[resp.bars.length - 1];
+      const maxMs = parseEndParamToMs(nextSlot.end);
+      const safeBars = resp.bars.filter((b) => b.t <= maxMs);
+      const newBar = safeBars[safeBars.length - 1];
       if (!newBar) {
         setReplay((r) => (r ? { ...r, timelineIdx: nextIdx } : null));
         return;
@@ -819,6 +923,11 @@ export default function App() {
 
       // Push bar smoothly into KLineChart without losing zoom/scroll
       paneHandlesRef.current.get(activePane.id)?.pushStreamBar(newBar);
+      if (isIntradayPeriod(replay.period)) {
+        setReplayFormingBar((prev) =>
+          mergeMinuteIntoFormingBar(prev, nextSlot.date, newBar, prev?.preClose)
+        );
+      }
 
       setReplay((prev) => {
         if (!prev || prev.phase !== 'active') return prev;
@@ -973,7 +1082,8 @@ export default function App() {
           period = '1d';
           startIdx = 0;
         } else {
-          // Minute blind test: 241 intraday bars, start at 09:35 (index 5) so opening curve is visible
+          // Minute blind test: 241 intraday bars; Quiz.startTime is the blind starting cursor
+          // (bars <= startTime are visible, bars > startTime stay hidden).
           const times = getAShareMinuteTimes();
           timeline = times.map((t) => ({
             ms: shanghaiToMs(quiz.date, t),
@@ -984,20 +1094,50 @@ export default function App() {
             close: 0,
           }));
           period = 'time';
-          startIdx = Math.min(5, timeline.length - 1);
+          const reqStart = quiz.startTime?.trim().slice(0, 5);
+          if (reqStart) {
+            const exactIdx = times.indexOf(reqStart);
+            if (exactIdx >= 0) {
+              startIdx = exactIdx;
+            } else {
+              const geIdx = times.findIndex((t) => t >= reqStart);
+              startIdx = geIdx >= 0 ? geIdx : timeline.length - 1;
+            }
+          } else {
+            startIdx = 0;
+          }
         }
 
         const first = timeline[startIdx];
-        const resp = await backend.getBars({
-          code: quiz.code,
-          period: chartPeriodToBackend(period),
-          end: first.end,
-          limit: 2,
-          adjust: 'qfq',
-        });
-        const curBar = resp.bars[resp.bars.length - 1];
+        const isMinuteBlind = opts.mode === 'minute';
+        const [resp, preDayInfo, prevDay] = await Promise.all([
+          backend.getBars({
+            code: quiz.code,
+            period: chartPeriodToBackend(period),
+            end: first.end,
+            limit: isMinuteBlind ? 250 : 2,
+            adjust: 'qfq',
+          }),
+          isMinuteBlind
+            ? backend.getDayInfo(quiz.code, quiz.date).catch(() => null)
+            : Promise.resolve(null),
+          isMinuteBlind
+            ? resolvePrevTradingDay(quiz.date).catch(() => shiftCalendarDays(quiz.date, -1))
+            : Promise.resolve(null),
+        ]);
+        const firstMaxMs = parseEndParamToMs(first.end);
+        const safeBars = resp.bars.filter((b) => b.t <= firstMaxMs);
+        const curBar = safeBars[safeBars.length - 1];
+        const initialFormingBar = isMinuteBlind
+          ? buildFormingDailyBar(quiz.date, safeBars, preDayInfo?.preClose)
+          : null;
+
+        if (prevDay) {
+          setPrevTradingDayCache((c) => ({ ...c, [quiz.date]: prevDay }));
+        }
 
         setReplay(null);
+        setReplayFormingBar(null);
         setBlindLaunchOpen(false);
         setBlindRevealOpen(false);
         setView('chart');
@@ -1013,6 +1153,7 @@ export default function App() {
           quizId: quiz.quizId,
           mode: opts.mode,
           pool: opts.pool,
+          startTime: isMinuteBlind ? first.time : undefined,
           tags: opts.tags,
           code: quiz.code,
           name: resp.name || quiz.code,
@@ -1023,15 +1164,16 @@ export default function App() {
           cursorEnd: first.end,
           cursorMs: curBar?.t ?? first.ms,
           lastClose: curBar?.close ?? 0,
+          formingBar: initialFormingBar,
           stepIdx: startIdx,
           maxSteps: timeline.length - 1,
           playing: false,
-          speed: opts.mode === 'minute' ? 5 : 1,
+          speed: isMinuteBlind ? 5 : 1,
           revealed: false,
           timeline,
           records: [],
           account: createInitialAccount(),
-          showDailyContext: opts.mode === 'minute',
+          showDailyContext: isMinuteBlind,
           hideThemes: Boolean(opts.hideThemes),
         });
 
@@ -1040,7 +1182,7 @@ export default function App() {
         pushToast(
           opts.mode === 'daily'
             ? '日线盲测已开始（名称与日期已隐藏，按 B/H/S/F 或 Shift+→ 推进）'
-            : '分时盲测已开始（右侧仅展示昨日市场情绪）',
+            : `分时盲测已开始（起始光标 ${first.time ?? '09:30'}，右侧仅展示昨日市场情绪）`,
           'success'
         );
       } catch (err) {
@@ -1098,16 +1240,35 @@ export default function App() {
         }
 
         const first = timeline[startIdx];
-        const resp = await backend.getBars({
-          code: entry.code,
-          period: chartPeriodToBackend(period),
-          end: first.end,
-          limit: 2,
-          adjust: 'qfq',
-        });
-        const curBar = resp.bars[resp.bars.length - 1];
+        const isMinuteReview = reviewMode === 'minute';
+        const [resp, preDayInfo, prevDay] = await Promise.all([
+          backend.getBars({
+            code: entry.code,
+            period: chartPeriodToBackend(period),
+            end: first.end,
+            limit: isMinuteReview ? 250 : 2,
+            adjust: 'qfq',
+          }),
+          isMinuteReview
+            ? backend.getDayInfo(entry.code, stepDate).catch(() => null)
+            : Promise.resolve(null),
+          isMinuteReview
+            ? resolvePrevTradingDay(stepDate).catch(() => shiftCalendarDays(stepDate, -1))
+            : Promise.resolve(null),
+        ]);
+        const firstMaxMs = parseEndParamToMs(first.end);
+        const safeBars = resp.bars.filter((b) => b.t <= firstMaxMs);
+        const curBar = safeBars[safeBars.length - 1];
+        const initialFormingBar = isMinuteReview
+          ? buildFormingDailyBar(stepDate, safeBars, preDayInfo?.preClose)
+          : null;
+
+        if (prevDay) {
+          setPrevTradingDayCache((c) => ({ ...c, [stepDate]: prevDay }));
+        }
 
         setReplay(null);
+        setReplayFormingBar(null);
         setBlindLaunchOpen(false);
         setBlindRevealOpen(false);
         setView('chart');
@@ -1123,6 +1284,7 @@ export default function App() {
           quizId: `mistake-review-${entry.id}-${Date.now()}`,
           mode: reviewMode,
           pool: entry.pool ?? 'all',
+          startTime: isMinuteReview ? first.time : undefined,
           tags: ['mistake_review'],
           code: entry.code,
           name: resp.name || entry.name || entry.code,
@@ -1133,15 +1295,16 @@ export default function App() {
           cursorEnd: first.end,
           cursorMs: curBar?.t ?? first.ms,
           lastClose: curBar?.close ?? 0,
+          formingBar: initialFormingBar,
           stepIdx: startIdx,
           maxSteps: timeline.length - 1,
           playing: false,
-          speed: reviewMode === 'minute' ? 5 : 1,
+          speed: isMinuteReview ? 5 : 1,
           revealed: false,
           timeline,
           records: [],
           account: createInitialAccount(),
-          showDailyContext: reviewMode === 'minute',
+          showDailyContext: isMinuteReview,
           hideThemes: false,
           mistakeReview: {
             entryId: entry.id,
@@ -1180,6 +1343,10 @@ export default function App() {
             ...r,
             nextOpenRet: out.nextOpenRet,
             nextCloseRet: out.nextCloseRet,
+            signedRet: out.signedRet ?? null,
+            thresholdPct: out.thresholdPct ?? null,
+            legacyCorrect: out.legacyCorrect ?? null,
+            scoring: out.scoring ?? null,
             correct: out.correct,
           };
         } catch {
@@ -1210,7 +1377,9 @@ export default function App() {
         limit: 2,
         adjust: 'qfq',
       });
-      const newBar = resp.bars[resp.bars.length - 1];
+      const maxMs = parseEndParamToMs(nextSlot.end);
+      const safeBars = resp.bars.filter((b) => b.t <= maxMs);
+      const newBar = safeBars[safeBars.length - 1];
       if (newBar) {
         paneHandlesRef.current.get(activePane.id)?.pushStreamBar(newBar);
       }
@@ -1232,6 +1401,15 @@ export default function App() {
         }
         const atEnd = nextIdx >= prev.timeline.length - 1;
         if (atEnd) finishedNow = true;
+        const nextFormingBar =
+          prev.mode === 'minute' && newBar
+            ? mergeMinuteIntoFormingBar(
+                prev.formingBar,
+                nextSlot.date,
+                newBar,
+                prev.formingBar?.preClose
+              )
+            : prev.formingBar;
         return {
           ...prev,
           stepIdx: nextIdx,
@@ -1240,6 +1418,7 @@ export default function App() {
           cursorTime: nextSlot.time,
           cursorMs: newBar?.t ?? nextSlot.ms,
           lastClose: newBar?.close ?? prev.lastClose,
+          formingBar: nextFormingBar,
           playing: atEnd ? false : prev.playing,
           account: nextAccount,
         };
@@ -1357,6 +1536,10 @@ export default function App() {
                 role,
                 nextOpenRet: out?.nextOpenRet ?? null,
                 nextCloseRet: out?.nextCloseRet ?? null,
+                signedRet: out?.signedRet ?? null,
+                thresholdPct: out?.thresholdPct ?? null,
+                legacyCorrect: out?.legacyCorrect ?? null,
+                scoring: out?.scoring ?? null,
                 correct: out?.correct ?? null,
                 journalId,
               },
@@ -1409,6 +1592,10 @@ export default function App() {
                   role,
                   nextOpenRet: out?.nextOpenRet ?? null,
                   nextCloseRet: out?.nextCloseRet ?? null,
+                  signedRet: out?.signedRet ?? null,
+                  thresholdPct: out?.thresholdPct ?? null,
+                  legacyCorrect: out?.legacyCorrect ?? null,
+                  scoring: out?.scoring ?? null,
                   correct: out?.correct ?? null,
                   journalId,
                 },
@@ -1457,7 +1644,6 @@ export default function App() {
           `已在 ${blind.cursorTime} 记录「${action === 'buy' ? '买入（下分钟开盘）' : '观望'}」，可继续回放或点击揭晓`,
           'success'
         );
-        void refreshJournal();
       }
     },
     [blind, stepBlindForward, pushToast, refreshJournal]
@@ -1796,6 +1982,8 @@ export default function App() {
                   theme={settings.theme}
                   upColor={settings.upColor}
                   endParam={sentimentDate}
+                  formingBar={blind?.formingBar ?? null}
+                  formingCursorLabel={blind?.cursorTime ? `截至 ${blind.cursorTime}` : undefined}
                   reloadNonce={paneReloadNonce[activePane.id] ?? 0}
                   drawingTool="cursor"
                   magnet={false}
@@ -1804,7 +1992,7 @@ export default function App() {
                   onDrawingFinished={() => {}}
                   blindMask={{
                     enabled: isBlindHidden,
-                    anchorDate: sentimentDate,
+                    anchorDate: blind?.anchorDate ?? sentimentDate,
                     mode: 'daily',
                   }}
                   onActivate={() => {}}
@@ -1879,11 +2067,13 @@ export default function App() {
               onReplayChangePeriod={handleReplayChangePeriod}
               onReplayJumpRealtime={() => {
                 setReplay(null);
+                setReplayFormingBar(null);
                 bumpPaneReload(activePane.id);
                 pushToast('已跳回实时最新行情');
               }}
               onReplayExit={() => {
                 setReplay(null);
+                setReplayFormingBar(null);
                 bumpPaneReload(activePane.id);
               }}
               onReplayTrade={(action, shares, note, conf, extra) =>
@@ -1916,6 +2106,7 @@ export default function App() {
                 setBlind(null);
                 setBlindRevealOpen(false);
                 bumpPaneReload(activePane.id);
+                void refreshJournal();
               }}
               onBlindToggleDailyContext={() =>
                 setBlind((b) => (b ? { ...b, showDailyContext: !b.showDailyContext } : null))
@@ -1928,7 +2119,7 @@ export default function App() {
                 height={bottomHeight}
                 activeTab={bottomTab}
                 onChangeTab={setBottomTab}
-                entries={journalEntries}
+                entries={visibleJournalEntries}
                 stats={journalStats}
                 loading={journalLoading}
                 onRefresh={() => void refreshJournal()}
@@ -1968,6 +2159,7 @@ export default function App() {
               sentimentDate={sentimentDate}
               isIntradaySentimentPrev={isIntradaySentimentPrev}
               isCursorUnclosed={isCursorUnclosed}
+              formingBar={blind?.mode === 'minute' ? blind.formingBar : replayFormingBar}
               isBlindHidden={isBlindHidden}
               isReplayOrBlind={Boolean(replay || blind)}
               hideThemesInBlind={Boolean(blind?.hideThemes)}
@@ -2040,7 +2232,7 @@ export default function App() {
       {/* ========== VIEW 3: FULLSCREEN STATS & JOURNAL PAGE ========== */}
       {view === 'stats' && (
         <StatsPage
-          entries={journalEntries}
+          entries={visibleJournalEntries}
           stats={journalStats}
           loading={journalLoading}
           theme={settings.theme}
@@ -2123,6 +2315,7 @@ export default function App() {
           setBlind(null);
           setBlindRevealOpen(false);
           bumpPaneReload(activePane.id);
+          void refreshJournal();
         }}
         onClose={() => setBlindRevealOpen(false)}
       />

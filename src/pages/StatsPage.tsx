@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import {
-  Activity,
+  AlertCircle,
+  Award,
   BarChart3,
   BookMarked,
   Bot,
-  CandlestickChart,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Clock,
+  HelpCircle,
+  Info,
   Loader2,
   RefreshCw,
   Search,
@@ -26,30 +30,41 @@ import type {
   JournalMode,
   JournalStats,
   MistakeEntry,
-  QuizPool,
   SentimentPhase,
   StatBucket,
+  StatVerdict,
   StockRole,
   ThemeMode,
 } from '../api/types';
-import { CalibrationChart } from '../components/CalibrationChart';
+import { CalibrationChart, type CalibrationModeFilter } from '../components/CalibrationChart';
 import { CoachMarkdown } from '../components/CoachReviewBox';
 import { MistakeBookPanel } from '../components/MistakeBookPanel';
 import { tip } from '../components/Tooltip';
 import { EmptyState, SkeletonRows, TopProgressBar } from '../components/UiPrimitives';
 import {
   ACTION_LABELS,
+  DEFAULT_THRESHOLD_PCT,
   MODE_LABELS,
   PHASE_LABELS,
-  POOL_LABELS,
   ROLE_LABELS,
+  VERDICT_LABELS,
+  VERDICT_SHORT_LABELS,
   actionBadgeClass,
+  formatCiHalfWidth,
+  formatCiRange,
+  formatEdgeRatioPct,
   formatPct,
+  formatPoolLabel,
   formatRatePct,
+  formatRatioPct,
   formatSentimentTierLabel,
+  formatThresholdRule,
+  isLegacyMinutePool,
+  isLegacyPoolKey,
   pctColorClass,
   phaseBadgeClass,
   roleBadgeClass,
+  verdictBadgeClass,
 } from '../utils/format';
 
 export type StatsSubTab = 'overview' | 'mistakes' | 'coach';
@@ -75,44 +90,212 @@ interface StatsPageProps {
   onToast?: (text: string, type?: 'info' | 'success' | 'error' | 'warn') => void;
 }
 
-function BreakdownCard({
+function resolveVerdict(bucket?: StatBucket | null): StatVerdict {
+  if (!bucket || bucket.evaluated < 30) return 'insufficient';
+  return bucket.verdict ?? 'unclear';
+}
+
+function buildVerdictSentence(bucket: StatBucket | null | undefined, scopeLabel: string): string {
+  if (!bucket || bucket.evaluated === 0 || bucket.accuracy == null) {
+    return `还没有「${scopeLabel}」的已评估判断——先去做几局日线或分时综合盲测，系统会自动与无脑策略对比。`;
+  }
+  const v = resolveVerdict(bucket);
+  const acc = formatRatioPct(bucket.accuracy);
+  const base = formatRatioPct(bucket.baseline);
+  const edge = formatEdgeRatioPct(bucket.edge);
+  const low = formatRatioPct(bucket.ciLow);
+  const high = formatRatioPct(bucket.ciHigh);
+
+  if (v === 'insufficient') {
+    return `目前${scopeLabel}仅 ${bucket.evaluated} 笔已评估样本（不足 30 笔），当前正确率 ${acc}，波动范围还很大，先凑满 30 笔再下结论。`;
+  }
+  if (v === 'better') {
+    return `你的${scopeLabel}正确率 ${acc} 显著跑赢无脑基准 ${base}（超出 ${edge}），95% 区间下限 ${low} 仍高于基准，说明判断具备真实正优势。`;
+  }
+  if (v === 'worse') {
+    return `你的${scopeLabel}正确率 ${acc} 显著低于无脑基准 ${base}（落后 ${edge}），95% 区间上限 ${high} 仍低于基准，建议先去错题本排查追高与逆势错误。`;
+  }
+  return `你的${scopeLabel}正确率 ${acc} 与无脑基准 ${base}（差值 ${edge}）的 95% 区间 [${low}–${high}] 仍有重叠，还不能确定是否真正优于无脑策略，需要继续积累样本。`;
+}
+
+function VerdictIcon({ verdict, size = 14 }: { verdict: StatVerdict; size?: number }) {
+  if (verdict === 'better') return <CheckCircle2 size={size} strokeWidth={2} />;
+  if (verdict === 'worse') return <AlertCircle size={size} strokeWidth={2} />;
+  if (verdict === 'unclear') return <HelpCircle size={size} strokeWidth={2} />;
+  return <Clock size={size} strokeWidth={2} />;
+}
+
+function ConfidenceIntervalGauge({ bucket }: { bucket: StatBucket }) {
+  if (bucket.evaluated === 0 || bucket.accuracy == null) return null;
+  const verdict = resolveVerdict(bucket);
+  const accPct = Math.max(0, Math.min(100, bucket.accuracy * 100));
+  const ciLowPct = Math.max(0, Math.min(100, (bucket.ciLow ?? bucket.accuracy) * 100));
+  const ciHighPct = Math.max(0, Math.min(100, (bucket.ciHigh ?? bucket.accuracy) * 100));
+  const basePct =
+    bucket.baseline != null ? Math.max(0, Math.min(100, bucket.baseline * 100)) : null;
+
+  return (
+    <div class="skill-gauge-wrap">
+      <div class="skill-gauge-track">
+        <div class="skill-gauge-midtick" style={{ left: '50%' }} />
+        <div
+          class={`skill-gauge-ci tone-${verdict}`}
+          style={{
+            left: `${ciLowPct}%`,
+            width: `${Math.max(1.5, ciHighPct - ciLowPct)}%`,
+          }}
+        />
+        {basePct !== null && (
+          <div
+            class="skill-gauge-baseline"
+            style={{ left: `${basePct}%` }}
+            {...tip(`无脑基准 ${basePct.toFixed(1)}%`, undefined, 'top')}
+          >
+            <span class="skill-gauge-base-tag num">基准 {basePct.toFixed(1)}%</span>
+          </div>
+        )}
+        <div
+          class={`skill-gauge-dot tone-${verdict}`}
+          style={{ left: `${accPct}%` }}
+          {...tip(`正确率 ${accPct.toFixed(1)}%`, undefined, 'top')}
+        />
+      </div>
+      <div class="skill-gauge-axis num text-muted">
+        <span>0%</span>
+        <span>
+          95% 区间 {formatCiRange(bucket.ciLow, bucket.ciHigh)}（区间越窄越确定，完全在橙色基准线右侧即为显著优于基准）
+        </span>
+        <span>100%</span>
+      </div>
+    </div>
+  );
+}
+
+function BreakdownTableCard({
   title,
   buckets,
   labelFn,
+  isPoolTable = false,
+  testId,
 }: {
   title: string;
   buckets: Record<string, StatBucket> | undefined;
   labelFn: (k: string) => string;
+  isPoolTable?: boolean;
+  testId?: string;
 }) {
   const items = Object.entries(buckets ?? {});
   return (
-    <div class="stat-card">
+    <div class="stat-card stat-table-card" data-testid={testId}>
       <h4>{title}</h4>
       {items.length === 0 ? (
         <div class="text-muted" style={{ padding: '12px 0', fontSize: '11.5px' }}>
           暂无统计样本
         </div>
       ) : (
-        items.map(([k, b]) => {
-          const pct = (b.accuracy ?? 0) * 100;
-          const cls = pct >= 58 ? 'good' : pct >= 45 ? 'mid' : 'low';
-          return (
-            <div key={k} class="bar-row">
-              <div class="bar-head">
-                <span class="text-secondary">{labelFn(k)}</span>
-                <span class="num">
-                  <b class={pct >= 50 ? 'text-up' : 'text-down'}>{pct.toFixed(1)}%</b>{' '}
-                  <span class="text-muted">
-                    ({b.correct}/{b.evaluated}，共{b.count}笔)
-                  </span>
-                </span>
-              </div>
-              <div class="bar-track">
-                <div class={`bar-fill ${cls}`} style={{ width: `${Math.min(100, pct)}%` }} />
-              </div>
-            </div>
-          );
-        })
+        <div style={{ overflowX: 'auto' }}>
+          <table class="data-table breakdown-table">
+            <thead>
+              <tr>
+                <th>分组</th>
+                <th class="td-right">样本</th>
+                <th class="td-right">正确率</th>
+                <th class="td-right">基准</th>
+                <th class="td-right">95% 区间</th>
+                <th class="td-right">结论</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map(([k, b]) => {
+                const isLowN = b.evaluated < 30;
+                const hasTradingVerdict = b.verdict != null;
+                const verdict: StatVerdict | null = isLowN
+                  ? 'insufficient'
+                  : b.verdict ?? (b.baseline != null ? 'unclear' : null);
+                const legacy = isPoolTable && isLegacyPoolKey(k);
+                const baseTip =
+                  b.baselineBull != null && b.baselineBear != null
+                    ? `全看多 ${formatRatioPct(b.baselineBull)} / 全看空 ${formatRatioPct(
+                        b.baselineBear
+                      )}`
+                    : b.evaluated > 0 && b.baseline == null
+                    ? '含新闻辨析样本，交易基准不适用'
+                    : undefined;
+                return (
+                  <tr
+                    key={k}
+                    class={isLowN ? 'row-insufficient' : ''}
+                    data-verdict={verdict ?? 'na'}
+                  >
+                    <td>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                        <span class={isLowN ? 'text-muted' : 'text-primary'} style={{ fontWeight: 550 }}>
+                          {labelFn(k)}
+                        </span>
+                        {legacy && (
+                          <span
+                            class="badge badge-warn"
+                            {...tip('旧分时题池含当日结果信息，不计入真实水平评估', undefined, 'top')}
+                          >
+                            旧题池（含结果信息）
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td class="td-right num">
+                      <span>
+                        {b.correct}/{b.evaluated}
+                      </span>
+                      {b.count !== b.evaluated && (
+                        <span class="text-muted" style={{ fontSize: '10px', marginLeft: '3px' }}>
+                          ({b.count})
+                        </span>
+                      )}
+                    </td>
+                    <td class="td-right num">
+                      <b
+                        class={
+                          isLowN
+                            ? 'text-muted'
+                            : verdict === 'better'
+                            ? 'text-up'
+                            : verdict === 'worse'
+                            ? 'text-down'
+                            : 'text-bright'
+                        }
+                      >
+                        {formatRatioPct(b.accuracy)}
+                      </b>
+                    </td>
+                    <td
+                      class="td-right num text-secondary"
+                      {...(baseTip ? tip(baseTip, undefined, 'top') : {})}
+                    >
+                      {formatRatioPct(b.baseline)}
+                    </td>
+                    <td class="td-right num text-muted" style={{ fontSize: '11px' }}>
+                      {formatCiRange(b.ciLow, b.ciHigh)}
+                    </td>
+                    <td class="td-right">
+                      {verdict ? (
+                        <span class={`badge ${verdictBadgeClass(verdict)}`}>
+                          {VERDICT_SHORT_LABELS[verdict]}
+                          {!isLowN && hasTradingVerdict && b.edge != null && (
+                            <span class="num" style={{ opacity: 0.9 }}>
+                              {formatEdgeRatioPct(b.edge)}
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span class="badge badge-muted">含新闻/无基准</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );
@@ -139,9 +322,37 @@ export function StatsPage({
   onToast,
 }: StatsPageProps) {
   const [subTab, setSubTab] = useState<StatsSubTab>(focusSubTab ?? 'overview');
+  const [calMode, setCalMode] = useState<CalibrationModeFilter>('daily');
+  const [calStats, setCalStats] = useState<JournalStats | null>(null);
+  const [calLoading, setCalLoading] = useState(false);
   const [modeFilter, setModeFilter] = useState<'all' | JournalMode>('all');
   const [actionFilter, setActionFilter] = useState<'all' | JournalAction>('all');
   const [keyword, setKeyword] = useState('');
+
+  // Fetch mode-scoped stats for calibration curve (default 'daily' to avoid mixing with news)
+  useEffect(() => {
+    if (calMode === 'all') {
+      setCalStats(null);
+      setCalLoading(false);
+      return;
+    }
+    let alive = true;
+    setCalLoading(true);
+    backend
+      .journalStats({ mode: calMode })
+      .then((res) => {
+        if (alive) setCalStats(res);
+      })
+      .catch(() => {
+        if (alive) setCalStats(null);
+      })
+      .finally(() => {
+        if (alive) setCalLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [calMode, stats]);
 
   // AI Coach history state
   const [coachHistory, setCoachHistory] = useState<CoachHistoryItem[]>([]);
@@ -206,7 +417,10 @@ export function StatsPage({
     return true;
   });
 
-  const totalAcc = stats ? (stats.total.accuracy ?? 0) * 100 : 0;
+  const comprehensive = stats?.assessment?.comprehensive ?? stats?.total ?? null;
+  const special = stats?.assessment?.special ?? null;
+  const compVerdict = resolveVerdict(comprehensive);
+  const specVerdict = resolveVerdict(special);
   const dailyB = stats?.byMode?.daily;
   const minuteB = stats?.byMode?.minute;
   const newsB = stats?.byMode?.news;
@@ -232,7 +446,7 @@ export function StatsPage({
             onClick={() => setSubTab('overview')}
           >
             <BarChart3 size={12} strokeWidth={1.8} />
-            <span>总览与校准</span>
+            <span>真实水平与校准</span>
           </button>
           <button
             type="button"
@@ -278,112 +492,317 @@ export function StatsPage({
       </div>
 
       <div class="stats-scroll">
-        {/* ==================== SUB-TAB 1: OVERVIEW + CALIBRATION + JOURNAL ==================== */}
+        {/* ==================== SUB-TAB 1: REAL SKILL + CALIBRATION + BREAKDOWN TABLES + JOURNAL ==================== */}
         {subTab === 'overview' && (
           <>
-            {/* Top KPI cards */}
-            <div class="kpi-row">
-              <div class="kpi-box">
-                <div class="lbl">
-                  <span>总判断 / 买卖记录</span>
-                  <ClipboardList size={14} strokeWidth={1.7} />
-                </div>
-                <div class="val">{stats?.total.count ?? 0}</div>
-                <div class="sub num">
-                  已评估 {stats?.total.evaluated ?? 0} 笔 · 正确 {stats?.total.correct ?? 0} 笔
-                </div>
-              </div>
-
-              <div class="kpi-box">
-                <div class="lbl">
-                  <span>全模式综合胜率</span>
-                  <Target size={14} strokeWidth={1.7} />
-                </div>
-                <div class={`val ${totalAcc >= 50 ? 'text-up' : 'text-down'}`}>
-                  {stats && stats.total.evaluated > 0 ? `${totalAcc.toFixed(1)}%` : '--'}
-                </div>
-                <div class="sub">含日线、分时、新闻辨析与自由回放</div>
-              </div>
-
-              <div class="kpi-box">
-                <div class="lbl">
-                  <span>日线盲测胜率</span>
-                  <CandlestickChart size={14} strokeWidth={1.7} />
-                </div>
-                <div class={`val ${(dailyB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}`}>
-                  {dailyB && dailyB.evaluated > 0 ? `${((dailyB.accuracy ?? 0) * 100).toFixed(1)}%` : '--'}
-                </div>
-                <div class="sub num">
-                  {dailyB ? `${dailyB.correct} / ${dailyB.evaluated}（共 ${dailyB.count} 笔）` : '暂无记录'}
-                </div>
-              </div>
-
-              <div class="kpi-box">
-                <div class="lbl">
-                  <span>分时盲测 / 新闻辨析</span>
-                  <Activity size={14} strokeWidth={1.7} />
-                </div>
-                <div class="val" style={{ fontSize: '19px' }}>
-                  <span class={(minuteB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}>
-                    {minuteB && minuteB.evaluated > 0 ? `${((minuteB.accuracy ?? 0) * 100).toFixed(1)}%` : '--'}
+            {/* HERO CARD: 真实水平 (Comprehensive Assessment) */}
+            <section
+              class={`true-skill-card tone-${compVerdict}`}
+              data-testid="true-skill-card"
+            >
+              <div class="true-skill-header">
+                <div class="true-skill-title-row">
+                  <span class={`true-skill-icon tone-${compVerdict}`}>
+                    <Award size={16} strokeWidth={2} />
                   </span>
-                  <span class="text-muted"> / </span>
-                  <span class={(newsB?.accuracy ?? 0) >= 0.5 ? 'text-up' : 'text-down'}>
-                    {newsB && newsB.evaluated > 0 ? `${((newsB.accuracy ?? 0) * 100).toFixed(1)}%` : '--'}
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <h3 class="true-skill-title">真实水平</h3>
+                      <span
+                        class="badge badge-accent"
+                        {...tip(
+                          '仅统计日线与分时「全部股票」题池判断，不含题池筛选偏置与旧分时题池',
+                          undefined,
+                          'top'
+                        )}
+                      >
+                        综合评估 · 全部股票题池
+                      </span>
+                      <span class="text-muted" style={{ fontSize: '11px' }}>
+                        {formatThresholdRule(DEFAULT_THRESHOLD_PCT)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <span
+                  class={`verdict-pill tone-${compVerdict}`}
+                  data-testid="true-skill-verdict"
+                >
+                  <VerdictIcon verdict={compVerdict} size={14} />
+                  <span>{VERDICT_LABELS[compVerdict]}</span>
+                </span>
+              </div>
+
+              {/* 1-sentence novice-friendly conclusion */}
+              <div
+                class={`true-skill-conclusion tone-${compVerdict}`}
+                data-testid="true-skill-summary"
+              >
+                <Info size={14} strokeWidth={1.9} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span>{buildVerdictSentence(comprehensive, '综合评估')}</span>
+              </div>
+
+              {/* Core 4-metric strip: Accuracy ± CI, Baseline, Edge, Signed Return */}
+              <div class="true-skill-metrics num">
+                <div class="true-skill-metric primary">
+                  <div class="metric-lbl">综合方向判断正确率 ± 区间</div>
+                  <div class="metric-val-row">
+                    <span
+                      class={`metric-val ${
+                        compVerdict === 'better'
+                          ? 'text-up'
+                          : compVerdict === 'worse'
+                          ? 'text-down'
+                          : 'text-bright'
+                      }`}
+                    >
+                      {formatRatioPct(comprehensive?.accuracy)}
+                    </span>
+                    {comprehensive?.ciLow != null && comprehensive?.ciHigh != null && (
+                      <span class="metric-ci-half text-secondary">
+                        {formatCiHalfWidth(comprehensive.ciLow, comprehensive.ciHigh)}
+                      </span>
+                    )}
+                  </div>
+                  <div class="metric-sub text-muted">
+                    95% 区间 {formatCiRange(comprehensive?.ciLow, comprehensive?.ciHigh)} · 正确{' '}
+                    {comprehensive?.correct ?? 0} / 已评 {comprehensive?.evaluated ?? 0} 笔
+                  </div>
+                </div>
+
+                <div class="true-skill-metric">
+                  <div class="metric-lbl">无脑基准（盲猜上限）</div>
+                  <div class="metric-val text-warn">
+                    {formatRatioPct(comprehensive?.baseline)}
+                  </div>
+                  <div class="metric-sub text-muted">
+                    全看多 {formatRatioPct(comprehensive?.baselineBull)} / 全看空{' '}
+                    {formatRatioPct(comprehensive?.baselineBear)}
+                  </div>
+                </div>
+
+                <div class="true-skill-metric">
+                  <div class="metric-lbl">超出基准 (Edge)</div>
+                  <div
+                    class={`metric-val ${
+                      comprehensive?.edge == null
+                        ? 'text-muted'
+                        : comprehensive.edge > 0
+                        ? 'text-up'
+                        : comprehensive.edge < 0
+                        ? 'text-down'
+                        : 'text-secondary'
+                    }`}
+                  >
+                    {formatEdgeRatioPct(comprehensive?.edge)}
+                  </div>
+                  <div class="metric-sub text-muted">综合正确率 − 无脑基准</div>
+                </div>
+
+                <div class="true-skill-metric">
+                  <div class="metric-lbl">平均判断收益（方向×次日涨跌幅）</div>
+                  <div class={`metric-val ${pctColorClass(comprehensive?.avgSignedRet)}`}>
+                    {formatPct(comprehensive?.avgSignedRet)}
+                  </div>
+                  <div class="metric-sub text-muted">
+                    看多扣费均收 {formatPct(comprehensive?.avgBullRet)}（已扣 0.2%）
+                  </div>
+                </div>
+              </div>
+
+              {comprehensive && <ConfidenceIntervalGauge bucket={comprehensive} />}
+            </section>
+
+            {/* SECONDARY ROW: 专项训练 + 全量概览 */}
+            <div class="assessment-secondary-grid">
+              <div class="stat-card special-training-card" data-testid="special-training-card">
+                <div class="special-card-head">
+                  <div>
+                    <h4 style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      <Target size={14} strokeWidth={1.8} class="text-accent" />
+                      专项训练（定向题池）
+                    </h4>
+                    <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                      涨停 / 炸板 / 首板 / 连板 / 冲高 / 接力等专项题池，不含旧分时题池
+                    </div>
+                  </div>
+                  <span class={`badge ${verdictBadgeClass(specVerdict)}`}>
+                    <VerdictIcon verdict={specVerdict} size={11} />
+                    {VERDICT_LABELS[specVerdict]}
                   </span>
                 </div>
-                <div class="sub num">
-                  分时 {minuteB?.count ?? 0} · 新闻 {newsB?.count ?? 0} · 回放 {freeB?.count ?? 0}
+
+                <div class="special-metrics-row num">
+                  <div class="special-metric-cell">
+                    <span class="kv-label">正确率 ± 区间</span>
+                    <div class="special-metric-val">
+                      <b
+                        class={
+                          specVerdict === 'better'
+                            ? 'text-up'
+                            : specVerdict === 'worse'
+                            ? 'text-down'
+                            : 'text-bright'
+                        }
+                      >
+                        {formatRatioPct(special?.accuracy)}
+                      </b>
+                      {special?.ciLow != null && special?.ciHigh != null && (
+                        <span class="text-muted" style={{ fontSize: '11px' }}>
+                          {formatCiHalfWidth(special.ciLow, special.ciHigh)}
+                        </span>
+                      )}
+                    </div>
+                    <span class="text-muted" style={{ fontSize: '10.5px' }}>
+                      区间 {formatCiRange(special?.ciLow, special?.ciHigh)}
+                    </span>
+                  </div>
+
+                  <div class="special-metric-cell">
+                    <span class="kv-label">无脑基准</span>
+                    <div class="special-metric-val">
+                      <b class="text-warn">{formatRatioPct(special?.baseline)}</b>
+                    </div>
+                    <span class="text-muted" style={{ fontSize: '10.5px' }}>
+                      超出{' '}
+                      <b class={pctColorClass(special?.edge)}>
+                        {formatEdgeRatioPct(special?.edge)}
+                      </b>
+                    </span>
+                  </div>
+
+                  <div class="special-metric-cell">
+                    <span class="kv-label">样本 / 平均判断收益</span>
+                    <div class="special-metric-val">
+                      <b class="text-bright">
+                        {special?.correct ?? 0}/{special?.evaluated ?? 0}
+                      </b>
+                    </div>
+                    <span
+                      class="text-muted"
+                      style={{ fontSize: '10px' }}
+                      {...tip('平均判断收益（方向×次日涨跌幅）', undefined, 'top')}
+                    >
+                      方向×次日涨跌幅{' '}
+                      <b class={pctColorClass(special?.avgSignedRet)}>
+                        {formatPct(special?.avgSignedRet)}
+                      </b>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="stat-card special-training-card">
+                <div class="special-card-head">
+                  <div>
+                    <h4 style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      <ClipboardList size={14} strokeWidth={1.8} class="text-secondary" />
+                      全模式记录总览
+                    </h4>
+                    <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                      总计 {stats?.total.count ?? 0} 笔记录（已评 {stats?.total.evaluated ?? 0} 笔，正确{' '}
+                      {stats?.total.correct ?? 0} 笔）
+                    </div>
+                  </div>
+                  <span class="badge badge-muted num">
+                    总正确率 {formatRatioPct(stats?.total.accuracy)}
+                  </span>
+                </div>
+
+                <div class="mode-mini-grid num">
+                  {[
+                    { label: '日线盲测', b: dailyB },
+                    { label: '分时盲测', b: minuteB },
+                    { label: '新闻辨析', b: newsB },
+                    { label: '自由回放', b: freeB },
+                  ].map((m) => (
+                    <div key={m.label} class="mode-mini-cell">
+                      <span class="text-muted" style={{ fontSize: '10.5px' }}>
+                        {m.label}
+                      </span>
+                      <b
+                        class={
+                          m.b && m.b.verdict === 'better'
+                            ? 'text-up'
+                            : m.b && m.b.verdict === 'worse'
+                            ? 'text-down'
+                            : 'text-bright'
+                        }
+                        style={{ fontSize: '14px' }}
+                      >
+                        {formatRatioPct(m.b?.accuracy)}
+                      </b>
+                      <span class="text-muted" style={{ fontSize: '10px' }}>
+                        {m.b ? `${m.b.correct}/${m.b.evaluated} (${m.b.count})` : '0 笔'}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
 
-            {/* Calibration Curve (SPEC v0.4) */}
+            {/* Calibration Curve (v0.5: per-confidence baseline + ± CI, default 'daily' to avoid mixing with news) */}
             <CalibrationChart
-              calibration={stats?.calibration}
-              byConfidence={stats?.byConfidence}
+              calibration={(calMode === 'all' ? stats : calStats)?.calibration}
+              byConfidence={(calMode === 'all' ? stats : calStats)?.byConfidence}
+              modeFilter={calMode}
+              onChangeModeFilter={setCalMode}
+              loading={calLoading}
               theme={theme}
             />
 
-            {/* Breakdown bars */}
-            <div class="stat-bars-grid">
-              <BreakdownCard
-                title="按模式胜率"
+            {/* Breakdown Tables (v0.5: 基准 / 95% 区间 / 样本 < 30 灰显并标样本不足) */}
+            <div class="stat-tables-grid" data-testid="breakdown-tables-grid">
+              <BreakdownTableCard
+                title="按模式分组"
                 buckets={stats?.byMode}
                 labelFn={(k) => MODE_LABELS[k as JournalMode] ?? k}
-              />
-              <BreakdownCard
-                title="按操作类型胜率"
-                buckets={stats?.byAction}
-                labelFn={(k) => ACTION_LABELS[k as JournalAction] ?? k}
-              />
-              <BreakdownCard
-                title="按当时市场情绪分档胜率"
-                buckets={stats?.bySentiment}
-                labelFn={formatSentimentTierLabel}
-              />
-              <BreakdownCard
-                title="按信心度胜率"
-                buckets={stats?.byConfidence}
-                labelFn={(k) => `信心 ${k} 分`}
-              />
-              <BreakdownCard
-                title="按主观情绪阶段胜率"
-                buckets={stats?.byPhase}
-                labelFn={(k) => PHASE_LABELS[k as SentimentPhase] ?? k}
-              />
-              <BreakdownCard
-                title="按个股地位胜率"
-                buckets={stats?.byRole}
-                labelFn={(k) => ROLE_LABELS[k as StockRole] ?? k}
+                testId="breakdown-by-mode"
               />
               {stats?.byPool && Object.keys(stats.byPool).length > 0 && (
-                <BreakdownCard
-                  title="按出题标的池胜率"
+                <BreakdownTableCard
+                  title="按出题标的池分组"
                   buckets={stats?.byPool}
-                  labelFn={(k) => POOL_LABELS[k as QuizPool] ?? k}
+                  labelFn={(k) =>
+                    isLegacyPoolKey(k)
+                      ? formatPoolLabel(k, { short: true }).replace(/ · 旧题池（含结果信息）$/, '')
+                      : formatPoolLabel(k, { short: true })
+                  }
+                  isPoolTable
+                  testId="breakdown-by-pool"
                 />
               )}
+              <BreakdownTableCard
+                title="按主观情绪阶段分组"
+                buckets={stats?.byPhase}
+                labelFn={(k) => PHASE_LABELS[k as SentimentPhase] ?? k}
+                testId="breakdown-by-phase"
+              />
+              <BreakdownTableCard
+                title="按信心度分组"
+                buckets={stats?.byConfidence}
+                labelFn={(k) => `信心 ${k} 分`}
+                testId="breakdown-by-confidence"
+              />
+              <BreakdownTableCard
+                title="按操作类型分组"
+                buckets={stats?.byAction}
+                labelFn={(k) => ACTION_LABELS[k as JournalAction] ?? k}
+                testId="breakdown-by-action"
+              />
+              <BreakdownTableCard
+                title="按当时市场情绪分档"
+                buckets={stats?.bySentiment}
+                labelFn={formatSentimentTierLabel}
+                testId="breakdown-by-sentiment"
+              />
+              <BreakdownTableCard
+                title="按个股地位分组"
+                buckets={stats?.byRole}
+                labelFn={(k) => ROLE_LABELS[k as StockRole] ?? k}
+                testId="breakdown-by-role"
+              />
             </div>
 
             {/* Full Journal Table */}
@@ -394,7 +813,7 @@ export function StatsPage({
                     历史判断日志 <span class="text-muted num" style={{ fontWeight: 500 }}>({filtered.length})</span>
                   </h4>
                   <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
-                    点击任意记录查看次日开/收执行结果、情绪快照并发起 AI 教练点评
+                    点击任意记录查看次日开/收执行结果、情绪快照并发起 AI 教练点评 · 判定规则：{formatThresholdRule(DEFAULT_THRESHOLD_PCT)}
                   </div>
                 </div>
 
@@ -452,7 +871,7 @@ export function StatsPage({
                     description={
                       hasFilter
                         ? '当前筛选条件未命中记录，可重置筛选查看全部日志'
-                        : '通过盲测训练、新闻辨析或回放模拟下单，系统会自动沉淀每一笔判断并追踪胜率'
+                        : '通过盲测训练、新闻辨析或回放模拟下单，系统会自动沉淀每一笔判断并追踪正确率'
                     }
                     actionLabel={hasFilter ? '清空筛选' : '开启盲测训练'}
                     onAction={
@@ -539,7 +958,17 @@ export function StatsPage({
                                   {ROLE_LABELS[e.role]}
                                 </span>
                               )}
-                              {!e.sentimentPhase && !e.role && <span class="text-muted">--</span>}
+                              {isLegacyMinutePool(e.pool, e.mode) && (
+                                <span
+                                  class="badge badge-warn"
+                                  {...tip('旧分时题池含当日结果信息，不计入真实水平评估', undefined, 'top')}
+                                >
+                                  旧题池
+                                </span>
+                              )}
+                              {!e.sentimentPhase && !e.role && !isLegacyMinutePool(e.pool, e.mode) && (
+                                <span class="text-muted">--</span>
+                              )}
                             </div>
                           </td>
                           <td class="num">{e.confidence}/5</td>

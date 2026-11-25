@@ -1,11 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Sparkles } from 'lucide-preact';
 import type { CalibrationBucket, StatBucket, ThemeMode } from '../api/types';
 import { getChartPalette } from '../utils/chartTokens';
+import {
+  formatCiHalfWidth,
+  formatCiRange,
+  formatRatioPct,
+  VERDICT_SHORT_LABELS,
+  verdictBadgeClass,
+} from '../utils/format';
+import { TopProgressBar } from './UiPrimitives';
+
+export type CalibrationModeFilter = 'daily' | 'minute' | 'all';
 
 interface CalibrationChartProps {
   calibration?: CalibrationBucket[];
   byConfidence?: Record<string, StatBucket>;
+  modeFilter?: CalibrationModeFilter;
+  onChangeModeFilter?: (mode: CalibrationModeFilter) => void;
+  loading?: boolean;
   theme: ThemeMode;
 }
 
@@ -21,14 +34,29 @@ function normalizeCalibration(
   }
   return [1, 2, 3, 4, 5].map((lv) => {
     const hit = byLv.get(lv);
-    if (hit) return hit;
     const b = byConfidence?.[String(lv)];
+    if (hit) {
+      return {
+        ...b,
+        ...hit,
+        confidence: lv,
+      };
+    }
     return {
       confidence: lv,
       count: b?.count ?? 0,
       evaluated: b?.evaluated ?? 0,
       correct: b?.correct ?? 0,
       accuracy: b?.accuracy ?? null,
+      ciLow: b?.ciLow ?? null,
+      ciHigh: b?.ciHigh ?? null,
+      baselineBull: b?.baselineBull ?? null,
+      baselineBear: b?.baselineBear ?? null,
+      baseline: b?.baseline ?? null,
+      edge: b?.edge ?? null,
+      verdict: b?.verdict ?? null,
+      avgSignedRet: b?.avgSignedRet ?? null,
+      avgBullRet: b?.avgBullRet ?? null,
     };
   });
 }
@@ -90,12 +118,12 @@ function interpretCalibration(buckets: CalibrationBucket[]): {
     if (diffPct >= 12 && highPct >= 55) {
       return {
         tone: 'good',
-        text: `信心校准良好：高信心（${highPct.toFixed(1)}%）显著领先低信心（${lowPct.toFixed(1)}%，+${diffPct.toFixed(1)}%），说明你已开始区分高确定性机会与模糊信号。`,
+        text: `信心校准良好：高信心（${highPct.toFixed(1)}%）显著领先低信心（${lowPct.toFixed(1)}%，+${diffPct.toFixed(1)}%），且可结合各档虚线基准与误差区间判断把握是否真正超额。`,
       };
     }
     return {
       tone: 'good',
-      text: `高信心略高于低信心（+${diffPct.toFixed(1)}%），直觉校准初见雏形，继续收敛 4–5 分的入场标准可拉大胜率区分度。`,
+      text: `高信心略高于低信心（+${diffPct.toFixed(1)}%），直觉校准初见雏形，继续收敛 4–5 分的入场标准可拉大与基准的距离。`,
     };
   }
 
@@ -105,7 +133,14 @@ function interpretCalibration(buckets: CalibrationBucket[]): {
   };
 }
 
-export function CalibrationChart({ calibration, byConfidence, theme }: CalibrationChartProps) {
+export function CalibrationChart({
+  calibration,
+  byConfidence,
+  modeFilter = 'daily',
+  onChangeModeFilter,
+  loading = false,
+  theme,
+}: CalibrationChartProps) {
   const buckets = useMemo(
     () => normalizeCalibration(calibration, byConfidence),
     [calibration, byConfidence]
@@ -114,13 +149,15 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [width, setWidth] = useState(520);
+  const [width, setWidth] = useState(560);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const height = 196;
+  const height = 228;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
+    const initW = Math.floor(el.clientWidth);
+    if (initW > 80) setWidth(initW);
     const ro = new ResizeObserver((entries) => {
       for (const e of entries) {
         const w = Math.floor(e.contentRect.width);
@@ -131,12 +168,12 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
     return () => ro.disconnect();
   }, []);
 
-  const padLeft = 40;
-  const padRight = 20;
-  const padTop = 24;
-  const padBottom = 34;
+  const padLeft = 42;
+  const padRight = 22;
+  const padTop = 30;
+  const padBottom = 38;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
@@ -155,7 +192,7 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
     const plotH = Math.max(20, height - padTop - padBottom);
     const n = buckets.length;
     const xAt = (i: number) => padLeft + ((i + 0.5) / n) * plotW;
-    const yAcc = (pct: number) => padTop + (1 - pct / 100) * plotH;
+    const yAcc = (pct: number) => padTop + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
 
     // Horizontal grid lines 0/25/50/75/100%
     ctx.strokeStyle = pal.gridLine;
@@ -173,41 +210,79 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
       ctx.fillText(`${v}%`, padLeft - 6, y);
     }
 
-    // 50% coin-flip baseline
+    // 50% coin-flip reference line (subtle)
     const y50 = Math.round(yAcc(50)) + 0.5;
     ctx.strokeStyle = pal.zeroLine;
-    ctx.setLineDash([4, 3]);
+    ctx.globalAlpha = 0.55;
+    ctx.setLineDash([3, 3]);
     ctx.beginPath();
     ctx.moveTo(padLeft, y50);
     ctx.lineTo(padLeft + plotW, y50);
     ctx.stroke();
     ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
 
-    // Accuracy bars (柱) + sample-count overlay bar inside bottom
     const maxCnt = Math.max(5, ...buckets.map((b) => b.count));
-    const barW = Math.max(26, Math.min(54, (plotW / n) * 0.44));
+    const barW = Math.max(26, Math.min(54, (plotW / n) * 0.42));
 
+    // Pass 1: Hover highlight + sample count + accuracy bars + CI error bars
     for (let i = 0; i < n; i++) {
       const b = buckets[i];
       const cx = xAt(i);
       const isHover = hoverIdx === i;
+      const isLowN = b.evaluated > 0 && b.evaluated < 30;
+
+      if (isHover) {
+        const colW = plotW / n;
+        ctx.fillStyle = pal.accentSoft;
+        ctx.globalAlpha = 0.35;
+        ctx.fillRect(padLeft + i * colW + 2, padTop, colW - 4, plotH);
+        ctx.globalAlpha = 1;
+      }
 
       // Subtle background sample-count column
-      const cntH = (b.count / maxCnt) * plotH * 0.35;
+      const cntH = (b.count / maxCnt) * plotH * 0.28;
       ctx.fillStyle = pal.accentSoft;
       ctx.fillRect(cx - barW / 2 - 4, padTop + plotH - cntH, barW + 8, cntH);
 
       // Main accuracy column
       if (b.evaluated > 0 && b.accuracy !== null) {
         const pct = b.accuracy * 100;
+        const basePct = (b.baseline ?? 0.5) * 100;
         const topY = yAcc(pct);
-        ctx.fillStyle =
-          pct >= 55 ? pal.upSoft : pct >= 45 ? pal.accentSoft : pal.downSoft;
-        ctx.strokeStyle =
-          pct >= 55 ? pal.up : pct >= 45 ? pal.accent : pal.down;
+        const isBetter = b.verdict === 'better' || pct >= basePct + 5;
+        const isWorse = b.verdict === 'worse' || pct < basePct - 5;
+
+        ctx.globalAlpha = isLowN ? 0.58 : 0.92;
+        ctx.fillStyle = isBetter ? pal.upSoft : isWorse ? pal.downSoft : pal.accentSoft;
+        ctx.strokeStyle = isBetter ? pal.up : isWorse ? pal.down : pal.accent;
         ctx.lineWidth = isHover ? 1.8 : 1.2;
         ctx.fillRect(cx - barW / 2, topY, barW, padTop + plotH - topY);
         ctx.strokeRect(cx - barW / 2, topY, barW, padTop + plotH - topY);
+        ctx.globalAlpha = 1;
+      }
+
+      // 95% Wilson CI whisker (± interval)
+      if (b.evaluated > 0 && b.ciLow != null && b.ciHigh != null) {
+        const yHigh = yAcc(b.ciHigh * 100);
+        const yLow = yAcc(b.ciLow * 100);
+        const capHalf = 6;
+
+        // Soft CI band
+        ctx.fillStyle = theme === 'dark' ? 'rgba(242, 245, 250, 0.08)' : 'rgba(15, 23, 42, 0.07)';
+        ctx.fillRect(cx - 5, yHigh, 10, Math.max(2, yLow - yHigh));
+
+        // Vertical whisker + end caps
+        ctx.strokeStyle = isHover ? pal.crosshairText : pal.axisText;
+        ctx.lineWidth = isHover ? 1.8 : 1.3;
+        ctx.beginPath();
+        ctx.moveTo(cx, yHigh);
+        ctx.lineTo(cx, yLow);
+        ctx.moveTo(cx - capHalf, yHigh);
+        ctx.lineTo(cx + capHalf, yHigh);
+        ctx.moveTo(cx - capHalf, yLow);
+        ctx.lineTo(cx + capHalf, yLow);
+        ctx.stroke();
       }
 
       // X-axis confidence label + sample count
@@ -219,10 +294,69 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
 
       ctx.fillStyle = pal.axisText;
       ctx.font = `10px ${pal.monoFamily}`;
-      ctx.fillText(`n=${b.evaluated}`, cx, padTop + plotH + 20);
+      ctx.fillText(
+        isLowN ? `n=${b.evaluated} (<30)` : `n=${b.evaluated}`,
+        cx,
+        padTop + plotH + 21
+      );
     }
 
-    // Connected polyline across evaluated points (点 + 线)
+    // Pass 2: Per-bucket baseline segments (amber dashed/solid marker) + subtle connector
+    ctx.strokeStyle = pal.warn;
+    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = 0.45;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    let baseStarted = false;
+    for (let i = 0; i < n; i++) {
+      const b = buckets[i];
+      if (b.evaluated === 0 || b.baseline == null) continue;
+      const cx = xAt(i);
+      const by = yAcc(b.baseline * 100);
+      if (!baseStarted) {
+        ctx.moveTo(cx, by);
+        baseStarted = true;
+      } else {
+        ctx.lineTo(cx, by);
+      }
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+
+    for (let i = 0; i < n; i++) {
+      const b = buckets[i];
+      if (b.evaluated === 0 || b.baseline == null) continue;
+      const cx = xAt(i);
+      const by = Math.round(yAcc(b.baseline * 100)) + 0.5;
+      const span = barW * 0.72;
+      const isHover = hoverIdx === i;
+
+      ctx.strokeStyle = pal.warn;
+      ctx.lineWidth = isHover ? 2.6 : 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - span, by);
+      ctx.lineTo(cx + span, by);
+      ctx.stroke();
+
+      // Tiny end ticks on baseline segment
+      ctx.beginPath();
+      ctx.moveTo(cx - span, by - 3);
+      ctx.lineTo(cx - span, by + 3);
+      ctx.moveTo(cx + span, by - 3);
+      ctx.lineTo(cx + span, by + 3);
+      ctx.stroke();
+
+      if (isHover) {
+        ctx.fillStyle = pal.warn;
+        ctx.font = `600 9.5px ${pal.monoFamily}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`基${(b.baseline * 100).toFixed(0)}%`, cx + span + 3, by + 3);
+      }
+    }
+
+    // Pass 3: Connected polyline across evaluated accuracy points
     ctx.strokeStyle = pal.accent;
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -241,28 +375,58 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
     }
     ctx.stroke();
 
-    // Dots & accuracy labels
+    // Pass 4: Dots & accuracy ± half-width labels
     for (let i = 0; i < n; i++) {
       const b = buckets[i];
       if (b.evaluated === 0 || b.accuracy === null) continue;
       const pct = b.accuracy * 100;
+      const basePct = (b.baseline ?? 0.5) * 100;
       const cx = xAt(i);
       const cy = yAcc(pct);
       const isHover = hoverIdx === i;
 
       ctx.beginPath();
       ctx.arc(cx, cy, isHover ? 6 : 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = pct >= 55 ? pal.up : pct >= 45 ? pal.accent : pal.down;
+      ctx.fillStyle =
+        b.verdict === 'better' || pct >= basePct + 5
+          ? pal.up
+          : b.verdict === 'worse' || pct < basePct - 5
+          ? pal.down
+          : pal.accent;
       ctx.fill();
       ctx.strokeStyle = pal.canvasBg;
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      ctx.fillStyle = pct >= 55 ? pal.up : pal.axisText;
-      ctx.font = `700 11px ${pal.monoFamily}`;
+      const ciTopY = b.ciHigh != null ? yAcc(b.ciHigh * 100) : cy;
+      const baseY = b.baseline != null ? yAcc(b.baseline * 100) : null;
+      let labelY = Math.min(cy - 8, ciTopY - 6);
+      if (baseY !== null && labelY >= baseY - 5 && labelY <= baseY + 14) {
+        labelY = baseY - 7;
+      }
+      labelY = Math.max(14, labelY);
+
+      const halfText =
+        b.ciLow != null && b.ciHigh != null
+          ? ` ${formatCiHalfWidth(b.ciLow, b.ciHigh, 0)}`
+          : '';
+      const labelText = `${pct.toFixed(1)}%${halfText}`;
+      ctx.font = `700 10.5px ${pal.monoFamily}`;
+      const tw = ctx.measureText(labelText).width;
+      ctx.fillStyle = pal.canvasBg;
+      ctx.globalAlpha = 0.86;
+      ctx.fillRect(cx - tw / 2 - 3, labelY - 12, tw + 6, 13);
+      ctx.globalAlpha = 1;
+
+      ctx.fillStyle =
+        b.verdict === 'better' || pct >= basePct + 5
+          ? pal.up
+          : b.verdict === 'worse' || pct < basePct - 5
+          ? pal.down
+          : pal.crosshairText;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
-      ctx.fillText(`${pct.toFixed(1)}%`, cx, Math.max(12, cy - 8));
+      ctx.fillText(labelText, cx, labelY);
     }
 
     ctx.restore();
@@ -270,23 +434,86 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
 
   const active = hoverIdx !== null ? buckets[hoverIdx] : null;
 
+  const scopeDesc =
+    modeFilter === 'daily'
+      ? '当前：日线盲测（仅含日线交易样本，各档基准完整）'
+      : modeFilter === 'minute'
+      ? '当前：分时盲测（仅含分时交易样本，各档基准完整）'
+      : '当前：全部模式（含新闻题的档位不计算交易基准，切至日线/分时可查看完整基准）';
+
   return (
     <div class="stat-card calibration-card" data-testid="calibration-card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+      <TopProgressBar active={loading} />
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          flexWrap: 'wrap',
+          gap: '8px',
+        }}
+      >
         <div>
-          <h4 style={{ margin: 0 }}>信心度校准曲线（1–5 分正确率 × 样本量）</h4>
+          <h4 style={{ margin: 0 }}>信心度校准曲线（1–5 分方向判断正确率 ± 95% 区间 × 各档基准线）</h4>
           <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
-            柱高与折线点表示正确率，浅蓝底柱与下方 n 表示样本数；理想曲线应从左到右单调上升
+            {scopeDesc} · 折线点为正确率，竖线为 95% Wilson 区间，橙色横杠为无脑基准线
           </div>
         </div>
-        {active && (
-          <span class="badge badge-accent num">
-            信心 {active.confidence} 分：
-            {active.evaluated > 0 && active.accuracy !== null
-              ? `${(active.accuracy * 100).toFixed(1)}% (${active.correct}/${active.evaluated}，共${active.count}笔)`
-              : `暂无已评样本（共${active.count}笔）`}
-          </span>
-        )}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          {onChangeModeFilter && (
+            <div class="seg-group" role="tablist" aria-label="校准曲线模式筛选" data-testid="calibration-mode-filter">
+              {(
+                [
+                  ['daily', '日线'],
+                  ['minute', '分时'],
+                  ['all', '全部'],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="tab"
+                  aria-selected={modeFilter === k}
+                  data-testid={`cal-filter-${k}`}
+                  class={`seg-btn ${modeFilter === k ? 'active' : ''}`}
+                  onClick={() => onChangeModeFilter(k)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div class="cal-legend-bar">
+            <span class="cal-legend-item">
+              <span class="cal-swatch-dot" />
+              正确率
+            </span>
+            <span class="cal-legend-item">
+              <span class="cal-swatch-ci" />
+              95% 区间
+            </span>
+            <span class="cal-legend-item">
+              <span class="cal-swatch-base" />
+              各档无脑基准
+            </span>
+            {active && (
+              <span class="badge badge-accent num" data-testid="calibration-hover-badge">
+                信心 {active.confidence} 分：
+                {active.evaluated > 0 && active.accuracy !== null
+                  ? `${formatRatioPct(active.accuracy)} ${formatCiHalfWidth(
+                      active.ciLow,
+                      active.ciHigh
+                    )} [${formatCiRange(active.ciLow, active.ciHigh)}] · 基准 ${formatRatioPct(
+                      active.baseline
+                    )} (${active.correct}/${active.evaluated})`
+                  : `暂无已评样本（共${active.count}笔）`}
+              </span>
+            )}
+          </div>
+        </div>
       </div>
 
       <div
@@ -311,6 +538,61 @@ export function CalibrationChart({ calibration, byConfidence, theme }: Calibrati
           }}
           onMouseLeave={() => setHoverIdx(null)}
         />
+      </div>
+
+      {/* Per-confidence summary strip (accuracy ± CI & baseline always readable at a glance) */}
+      <div class="cal-bucket-strip num" data-testid="calibration-bucket-strip">
+        {buckets.map((b, idx) => {
+          const isLowN = b.evaluated < 30;
+          const v = isLowN ? 'insufficient' : b.verdict ?? (b.baseline != null ? 'unclear' : null);
+          return (
+            <div
+              key={b.confidence}
+              class={`cal-bucket-cell ${hoverIdx === idx ? 'active' : ''} ${
+                isLowN ? 'is-low-n' : ''
+              }`}
+              onMouseEnter={() => setHoverIdx(idx)}
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              <div class="cal-bucket-head">
+                <span class="text-secondary" style={{ fontWeight: 600 }}>
+                  信心 {b.confidence}
+                </span>
+                <span class={`badge ${verdictBadgeClass(v)}`}>
+                  {b.evaluated === 0
+                    ? '无样本'
+                    : v
+                    ? VERDICT_SHORT_LABELS[v]
+                    : '含新闻'}
+                </span>
+              </div>
+              <div class="cal-bucket-acc">
+                <b
+                  class={
+                    b.verdict === 'better'
+                      ? 'text-up'
+                      : b.verdict === 'worse'
+                      ? 'text-down'
+                      : 'text-bright'
+                  }
+                >
+                  {formatRatioPct(b.accuracy)}
+                </b>
+                {b.ciLow != null && b.ciHigh != null && (
+                  <span class="text-muted" style={{ fontSize: '10.5px' }}>
+                    {formatCiHalfWidth(b.ciLow, b.ciHigh)}
+                  </span>
+                )}
+              </div>
+              <div class="cal-bucket-meta text-muted">
+                <span>区间 {formatCiRange(b.ciLow, b.ciHigh)}</span>
+                <span>
+                  基准 <b class="text-warn">{formatRatioPct(b.baseline)}</b> · {b.correct}/{b.evaluated}
+                </span>
+              </div>
+            </div>
+          );
+        })}
       </div>
 
       {/* 1-sentence calibration interpretation */}

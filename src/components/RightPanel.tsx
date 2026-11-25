@@ -18,6 +18,7 @@ import {
 } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type {
+  Bar,
   DayInfo,
   LadderStock,
   NewsItem,
@@ -33,6 +34,7 @@ import {
   formatPct,
   formatPrice,
   formatRatePct,
+  formatVolumeShares,
   normalizeRateRatio,
   parseBoardLadder,
   pctColorClass,
@@ -61,8 +63,10 @@ interface RightPanelProps {
   /** Date used for Sentiment tab (prev trading day in intraday replay / minute blind test!) */
   sentimentDate: string;
   isIntradaySentimentPrev: boolean;
-  /** True when in replay or blind intraday and cursorTime < 15:00 (post-close attribution hidden) */
+  /** True when in replay or blind intraday and cursorTime < 15:00 (post-close attribution & EOD dayInfo hidden) */
   isCursorUnclosed: boolean;
+  /** Intraday forming bar aggregated strictly from 1m bars <= cursorTime (when isCursorUnclosed) */
+  formingBar?: Bar | null;
   isBlindHidden: boolean;
   isReplayOrBlind: boolean;
   hideThemesInBlind?: boolean;
@@ -88,6 +92,7 @@ export function RightPanel({
   sentimentDate,
   isIntradaySentimentPrev,
   isCursorUnclosed,
+  formingBar = null,
   isBlindHidden,
   isReplayOrBlind,
   hideThemesInBlind = false,
@@ -101,6 +106,7 @@ export function RightPanel({
   onOpenMinuteReplayFromLadder,
 }: RightPanelProps) {
   const [dayInfo, setDayInfo] = useState<DayInfo | null>(null);
+  const [prevDayInfo, setPrevDayInfo] = useState<DayInfo | null>(null);
   const [infoLoading, setInfoLoading] = useState(false);
 
   const [sentSeries, setSentSeries] = useState<SentimentDay[]>([]);
@@ -131,26 +137,74 @@ export function RightPanel({
     if (!activeCode || !cursorDate) return;
     let alive = true;
     setInfoLoading(true);
-    backend
-      .getDayInfo(activeCode, cursorDate)
-      .then((res) => {
-        if (alive) setDayInfo(res);
-      })
-      .catch(() => {
-        if (alive) setDayInfo(null);
-      })
-      .finally(() => {
-        if (alive) setInfoLoading(false);
-      });
+    setDayInfo(null);
+    setPrevDayInfo(null);
+
+    if (isCursorUnclosed) {
+      // Intraday unclosed cursor: ONLY read pre-open constants (preClose/limitUp/limitDown/isSt)
+      // from cursorDate and strip ALL end-of-day fields; load yesterday's closed fundamentals separately.
+      const prevReq =
+        sentimentDate && sentimentDate < cursorDate
+          ? backend.getDayInfo(activeCode, sentimentDate).catch(() => null)
+          : Promise.resolve(null);
+      Promise.all([
+        backend.getDayInfo(activeCode, cursorDate).catch(() => null),
+        prevReq,
+      ])
+        .then(([todayRaw, prevRes]) => {
+          if (!alive) return;
+          if (todayRaw) {
+            setDayInfo({
+              date: todayRaw.date,
+              preClose: todayRaw.preClose,
+              limitUp: todayRaw.limitUp,
+              limitDown: todayRaw.limitDown,
+              isSt: todayRaw.isSt,
+              isLimitUp: false,
+              touchedUp: false,
+              broken: false,
+              board: 0,
+              pctChg: 0,
+              turnover: 0,
+              turnoverFree: 0,
+              volumeRatio: 0,
+              pe: null,
+              peTtm: null,
+              pb: null,
+              totalMv: 0,
+              circMv: 0,
+            });
+          } else {
+            setDayInfo(null);
+          }
+          setPrevDayInfo(prevRes);
+        })
+        .finally(() => {
+          if (alive) setInfoLoading(false);
+        });
+    } else {
+      backend
+        .getDayInfo(activeCode, cursorDate)
+        .then((res) => {
+          if (alive) setDayInfo(res);
+        })
+        .catch(() => {
+          if (alive) setDayInfo(null);
+        })
+        .finally(() => {
+          if (alive) setInfoLoading(false);
+        });
+    }
     return () => {
       alive = false;
     };
-  }, [activeCode, cursorDate]);
+  }, [activeCode, cursorDate, sentimentDate, isCursorUnclosed]);
 
   useEffect(() => {
     if (!sentimentDate) return;
     let alive = true;
     setSentLoading(true);
+    setSentSeries((prev) => (isBlindHidden ? [] : prev.filter((d) => d.date <= sentimentDate)));
     const start = shiftCalendarDays(sentimentDate, -50);
     backend
       .getSentiment(start, sentimentDate)
@@ -166,7 +220,7 @@ export function RightPanel({
     return () => {
       alive = false;
     };
-  }, [sentimentDate]);
+  }, [sentimentDate, isBlindHidden]);
 
   useEffect(() => {
     if (!effectiveLadderDate || isBlindHidden) {
@@ -227,6 +281,9 @@ export function RightPanel({
     }
 
     setNewsLoading(true);
+    if (!isSameReplayStream) {
+      setNewsItems([]);
+    }
     backend
       .getNews({
         start: newsWindow.start,
@@ -404,13 +461,13 @@ export function RightPanel({
                         <div class="wl-code mono">{w.code}</div>
                       </div>
                       <div class="num td-right" style={{ fontWeight: 600, color: 'var(--text-bright)' }}>
-                        {formatPrice(w.lastClose)}
+                        {isBlindHidden ? '--' : formatPrice(w.lastClose)}
                       </div>
                       <div
                         class={`num td-right ${pctColorClass(w.pctChg)}`}
                         style={{ fontWeight: 600 }}
                       >
-                        {formatPct(w.pctChg)}
+                        {isBlindHidden ? '--' : formatPct(w.pctChg)}
                       </div>
                       <button
                         type="button"
@@ -445,18 +502,32 @@ export function RightPanel({
                   )}
                 </div>
                 <div class="panel-section-sub num">
-                  {isBlindHidden ? '光标日详情（日期已隐藏）' : `光标日 ${cursorDate || '--'}`}
+                  {isCursorUnclosed
+                    ? isBlindHidden
+                      ? `盘中截至 ${cursorTime ?? '光标'}（日期已隐藏）`
+                      : `${cursorDate || '--'} ${cursorTime ?? ''}（盘中未收盘）`
+                    : isBlindHidden
+                    ? '光标日详情（日期已隐藏）'
+                    : `光标日 ${cursorDate || '--'}`}
                 </div>
               </div>
               {dayInfo && (
                 <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                   {dayInfo.isSt && <span class="badge badge-warn">ST</span>}
-                  {dayInfo.isLimitUp && (
-                    <span class="badge badge-up">
-                      {dayInfo.board >= 2 ? `${dayInfo.board}连板` : '涨停'}
+                  {isCursorUnclosed ? (
+                    <span class="badge badge-warn num" data-testid="info-intraday-badge">
+                      盘中截至 {cursorTime ?? '光标'}
                     </span>
+                  ) : (
+                    <>
+                      {dayInfo.isLimitUp && (
+                        <span class="badge badge-up">
+                          {dayInfo.board >= 2 ? `${dayInfo.board}连板` : '涨停'}
+                        </span>
+                      )}
+                      {dayInfo.broken && <span class="badge badge-warn">炸板</span>}
+                    </>
                   )}
-                  {dayInfo.broken && <span class="badge badge-warn">炸板</span>}
                 </div>
               )}
             </div>
@@ -476,11 +547,15 @@ export function RightPanel({
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                       <Tag size={11} strokeWidth={1.8} />
-                      所属题材
+                      {isCursorUnclosed ? '昨日所属题材' : '所属题材'}
                     </span>
                     {!canRevealReasons && (
                       <span class="text-muted" style={{ fontSize: '10px' }}>
-                        {isBlindHidden ? '揭晓后看归因' : '收盘后看归因'}
+                        {isCursorUnclosed
+                          ? '盘中不含当日归因'
+                          : isBlindHidden
+                          ? '揭晓后看归因'
+                          : '收盘后看归因'}
                       </span>
                     )}
                   </div>
@@ -488,6 +563,8 @@ export function RightPanel({
                     {infoPlates.map((pl) => {
                       const tipTxt = canRevealReasons
                         ? pl.reason || infoReason || ''
+                        : isCursorUnclosed
+                        ? '盘中仅参考昨日题材名，不含当日归因'
                         : isBlindHidden
                         ? '盲测揭晓后显示题材归因'
                         : '光标日收盘后显示题材归因';
@@ -522,6 +599,106 @@ export function RightPanel({
                 title="暂无当日详情"
                 description="所选光标日未查询到该标的的日频指标数据"
               />
+            ) : isCursorUnclosed ? (
+              (() => {
+                const intradayPct =
+                  formingBar && dayInfo.preClose > 0
+                    ? ((formingBar.close - dayInfo.preClose) / dayInfo.preClose) * 100
+                    : null;
+                const intradayTouchedUp = Boolean(
+                  formingBar && dayInfo.limitUp > 0 && formingBar.high >= dayInfo.limitUp - 0.005
+                );
+                return (
+                  <div class="kv-grid" data-testid="info-intraday-grid">
+                    <div class="kv-card">
+                      <div class="kv-label">当前涨跌幅（截至光标）</div>
+                      <div class={`kv-value ${pctColorClass(intradayPct)}`}>
+                        {formatPct(intradayPct)}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">昨收价</div>
+                      <div class="kv-value">{formatPrice(dayInfo.preClose)}</div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">涨停价</div>
+                      <div class="kv-value text-up">{formatPrice(dayInfo.limitUp)}</div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">跌停价</div>
+                      <div class="kv-value text-down">{formatPrice(dayInfo.limitDown)}</div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">盘中现价 / 开盘</div>
+                      <div class="kv-value" style={{ fontSize: '12px' }}>
+                        {formingBar
+                          ? `${formatPrice(formingBar.close)} / ${formatPrice(formingBar.open)}`
+                          : '--'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">盘中高 / 低</div>
+                      <div class="kv-value" style={{ fontSize: '12px' }}>
+                        {formingBar
+                          ? `${formatPrice(formingBar.high)} / ${formatPrice(formingBar.low)}`
+                          : '--'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">截至光标成交量</div>
+                      <div class="kv-value" style={{ fontSize: '12px' }}>
+                        {formingBar ? formatVolumeShares(formingBar.volume) : '--'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">截至光标成交额</div>
+                      <div class="kv-value" style={{ fontSize: '12px' }}>
+                        {formingBar ? formatAmount(formingBar.amount) : '--'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">昨日连板高度</div>
+                      <div class="kv-value text-board">
+                        {prevDayInfo ? (prevDayInfo.board > 0 ? `${prevDayInfo.board} 板` : '0') : '--'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">盘中触板（未收盘）</div>
+                      <div class="kv-value" style={{ fontSize: '12px' }}>
+                        {formingBar ? (intradayTouchedUp ? '曾触涨停' : '未触板') : '未收盘'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">流通市值（昨收）</div>
+                      <div class="kv-value">{formatMv(prevDayInfo?.circMv)}</div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">总市值（昨收）</div>
+                      <div class="kv-value">{formatMv(prevDayInfo?.totalMv)}</div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">PE / PE-TTM（昨收）</div>
+                      <div class="kv-value" style={{ fontSize: '12px' }}>
+                        {prevDayInfo?.pe !== null && prevDayInfo?.pe !== undefined
+                          ? prevDayInfo.pe.toFixed(1)
+                          : '--'}{' '}
+                        /{' '}
+                        {prevDayInfo?.peTtm !== null && prevDayInfo?.peTtm !== undefined
+                          ? prevDayInfo.peTtm.toFixed(1)
+                          : '--'}
+                      </div>
+                    </div>
+                    <div class="kv-card">
+                      <div class="kv-label">市净率 PB（昨收）</div>
+                      <div class="kv-value">
+                        {prevDayInfo?.pb !== null && prevDayInfo?.pb !== undefined
+                          ? prevDayInfo.pb.toFixed(2)
+                          : '--'}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()
             ) : (
               <div class="kv-grid">
                 <div class="kv-card">

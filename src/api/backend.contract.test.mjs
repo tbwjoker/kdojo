@@ -34,6 +34,8 @@ test('Tauri 参数保留 false/null，settings 只发送白名单字段', async 
   await backend.coachReview([42], false);
   await backend.coachReview([42]);
   await backend.coachHistory(2);
+  await backend.poolBaseline('daily', 'limitup');
+  await backend.poolBaseline('minute', 'surge5');
   assert.deepEqual(calls, [
     { command: 'get_ladder', args: { date: '2026-11-20', revealReasons: false, asOf } },
     { command: 'get_themes', args: { date: '2026-11-20', asOf } },
@@ -43,6 +45,8 @@ test('Tauri 参数保留 false/null，settings 只发送白名单字段', async 
     { command: 'coach_review', args: { entryIds: [42], refresh: false } },
     { command: 'coach_review', args: { entryIds: [42] } },
     { command: 'coach_history', args: { limit: 2 } },
+    { command: 'pool_baseline', args: { mode: 'daily', pool: 'limitup' } },
+    { command: 'pool_baseline', args: { mode: 'minute', pool: 'surge5' } },
   ]);
 
   await backend.setSettings({
@@ -83,7 +87,44 @@ test('新闻 ID 保持字符串，journalId 与复习 ID 保持数字，返回�
     coach_set_key: { ok: true, saved: false },
     mistake_review: { stage: 0, dueDate: '2026-11-26', lastReviewedAt: null },
     get_meta: { extras: { themes: null, news: null, error: 'fixture error' } },
-    journal_stats: { calibration: [{ confidence: 1, count: 0, evaluated: 0, correct: 0, accuracy: null }] },
+    journal_stats: {
+      calibration: [{ confidence: 1, count: 0, evaluated: 0, correct: 0, accuracy: null }],
+      assessment: {
+        comprehensive: {
+          count: 100,
+          evaluated: 100,
+          correct: 55,
+          accuracy: 0.55,
+          ciLow: 0.452,
+          ciHigh: 0.644,
+          baselineBull: 0.48,
+          baselineBear: 0.52,
+          baseline: 0.52,
+          edge: 0.03,
+          verdict: 'unclear',
+          avgSignedRet: 0.42,
+          avgBullRet: 0.35,
+        },
+        special: { count: 0, evaluated: 0, correct: 0, accuracy: null },
+      },
+    },
+    pool_baseline: { samples: 12000, upRate: 0.47, baseline: 0.53 },
+    random_quiz: { quizId: 'q1', mode: 'minute', code: '601127.SH', date: '2026-11-20', startTime: '10:15' },
+    journal_outcome: {
+      available: true,
+      nextDate: '2026-11-21',
+      entryPrice: 10.0,
+      executionTime: '15:00',
+      nextOpen: 10.02,
+      nextClose: 10.03,
+      nextOpenRet: 0.2,
+      nextCloseRet: 0.3,
+      correct: false,
+      legacyCorrect: true,
+      scoring: 'v2',
+      thresholdPct: 0.5,
+      signedRet: 0.3,
+    },
   };
   const calls = [];
   globalThis.window = {
@@ -107,6 +148,9 @@ test('新闻 ID 保持字符串，journalId 与复习 ID 保持数字，返回�
   assert.deepEqual(await backend.mistakeReview(42, false), responses.mistake_review);
   assert.deepEqual(await backend.getMeta(), responses.get_meta);
   assert.deepEqual(await backend.journalStats(), responses.journal_stats);
+  assert.deepEqual(await backend.poolBaseline('minute', 'surge5'), responses.pool_baseline);
+  assert.deepEqual(await backend.randomQuiz({ mode: 'minute', pool: 'surge5' }), responses.random_quiz);
+  assert.deepEqual(await backend.journalOutcome(42), responses.journal_outcome);
 });
 
 test('mock 与真实契约一致：15:00 边界、题目字段、标记、统计和单次提交', async () => {
@@ -163,4 +207,111 @@ test('mock 与真实契约一致：15:00 边界、题目字段、标记、统计
   assert.deepEqual(history[0].entryIds, entryIds);
   assert.equal((await backend.coachHistory()).filter((item) => item.key === history[0].key).length, 1);
   assert.ok([...storage.values()].every((value) => !value.includes('synthetic-mock-only')));
+});
+
+test('v0.5 mock 契约：pool_baseline、分时去泄漏与 startTime、0.5% 门槛、区间/基准/结论与 assessment', async () => {
+  const storage = new Map();
+  globalThis.window = {
+    location: { search: '' },
+    setTimeout,
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+  };
+
+  // 1) pool_baseline for daily & minute valid pools
+  for (const pool of ['all', 'limitup', 'broken', 'first_board', 'board2plus']) {
+    const b = await backend.poolBaseline('daily', pool);
+    assert.ok(b.samples > 0, `daily ${pool} should have samples`);
+    assert.ok(b.upRate > 0 && b.upRate < 1);
+    assert.equal(b.baseline, Math.max(b.upRate, 1 - b.upRate));
+  }
+  for (const pool of ['all', 'surge5', 'relay', 'relay_surge']) {
+    const b = await backend.poolBaseline('minute', pool);
+    assert.ok(b.samples > 0, `minute ${pool} should have samples`);
+    assert.ok(b.upRate > 0 && b.upRate < 1);
+    assert.equal(b.baseline, Math.max(b.upRate, 1 - b.upRate));
+  }
+
+  // 2) Minute legacy pools reject; valid minute pools return HH:MM startTime
+  for (const legacy of ['limitup', 'broken', 'first_board', 'board2plus']) {
+    await assert.rejects(backend.randomQuiz({ mode: 'minute', pool: legacy }), /泄漏当日结果/);
+    await assert.rejects(backend.poolBaseline('minute', legacy), /泄漏当日结果/);
+  }
+  const qAll = await backend.randomQuiz({ mode: 'minute', pool: 'all' });
+  assert.equal(qAll.startTime, '09:30');
+  const qRelay = await backend.randomQuiz({ mode: 'minute', pool: 'relay' });
+  assert.equal(qRelay.startTime, '09:30');
+  const qSurge = await backend.randomQuiz({ mode: 'minute', pool: 'surge5' });
+  assert.match(qSurge.startTime, /^\d{2}:\d{2}$/);
+  const qDaily = await backend.randomQuiz({ mode: 'daily', pool: 'limitup' });
+  assert.equal(qDaily.startTime, undefined);
+
+  // 3) Journal stats: assessment, Wilson CI, baseline, edge, all verdicts & legacy pool excluded from assessment
+  const st = await backend.journalStats();
+  assert.ok(st.assessment?.comprehensive && st.assessment?.special);
+  const comp = st.assessment.comprehensive;
+  assert.ok(comp.evaluated >= 30);
+  assert.equal(comp.verdict, 'better');
+  assert.ok(comp.ciLow > comp.baseline);
+  assert.ok(Math.abs(comp.edge - (comp.accuracy - comp.baseline)) < 1e-9);
+  assert.ok(comp.baseline >= 0.45 && comp.baseline <= 0.6);
+
+  // Legacy minute pools exist in byPool (matching backend `<pool> · 旧题池（含结果信息）` key) and are excluded from assessment
+  const legacyKeys = Object.keys(st.byPool).filter((k) => k.includes('旧题池'));
+  assert.ok(legacyKeys.length > 0, 'legacy minute pool entries should be separated in byPool');
+  const legacyCount = legacyKeys.reduce((s, k) => s + st.byPool[k].count, 0);
+  const dailyMinuteCount = (st.byMode.daily?.count ?? 0) + (st.byMode.minute?.count ?? 0);
+  assert.equal(comp.count + st.assessment.special.count + legacyCount, dailyMinuteCount);
+
+  // Verify diverse verdicts exist across byPool / byPhase / calibration for demo coverage
+  const allVerdicts = new Set([
+    ...Object.values(st.byPool).map((b) => b.verdict),
+    ...Object.values(st.byPhase).map((b) => b.verdict),
+    ...st.calibration.map((b) => b.verdict),
+  ]);
+  assert.ok(allVerdicts.has('better'));
+  assert.ok(allVerdicts.has('unclear'));
+  assert.ok(allVerdicts.has('worse'));
+  assert.ok(allVerdicts.has('insufficient'));
+
+  // 4) Non-news outcome exposes thresholdPct=0.5, signedRet, legacyCorrect & scoring='v2'
+  const allEntries = await backend.journalList(500);
+  const dailySample = allEntries.find((e) => e.mode === 'daily' && e.outcome?.available);
+  assert.ok(dailySample);
+  const out = await backend.journalOutcome(dailySample.id);
+  assert.equal(out.thresholdPct, 0.5);
+  assert.equal(out.scoring, 'v2');
+  assert.equal(typeof out.signedRet, 'number');
+  assert.equal(typeof out.legacyCorrect, 'boolean');
+  const bullish = dailySample.action === 'buy' || dailySample.action === 'hold';
+  assert.equal(out.correct, bullish ? out.nextCloseRet > 0.5 : out.nextCloseRet <= 0.5);
+  assert.equal(out.legacyCorrect, bullish ? out.nextCloseRet > 0 : out.nextCloseRet <= 0);
+
+  // Seeded data includes (0%, +0.5%] boundary entries where legacyCorrect !== correct
+  const divergent = allEntries.filter(
+    (e) =>
+      e.mode !== 'news' &&
+      e.outcome?.available &&
+      typeof e.outcome.correct === 'boolean' &&
+      typeof e.outcome.legacyCorrect === 'boolean' &&
+      e.outcome.correct !== e.outcome.legacyCorrect
+  );
+  assert.ok(divergent.length > 0, 'mock journal should contain legacyCorrect !== correct examples');
+
+  // 5) Calibration by mode: daily & minute have full trading baselines (no news mixing),
+  //    while unfiltered calibration nulls baseline on buckets containing evaluated news
+  const dailySt = await backend.journalStats({ mode: 'daily' });
+  const dailyEvalBuckets = dailySt.calibration.filter((b) => b.evaluated > 0);
+  assert.ok(dailyEvalBuckets.length >= 4);
+  assert.ok(dailyEvalBuckets.every((b) => typeof b.baseline === 'number'));
+
+  const minuteSt = await backend.journalStats({ mode: 'minute' });
+  const minuteEvalBuckets = minuteSt.calibration.filter((b) => b.evaluated > 0);
+  assert.ok(minuteEvalBuckets.length >= 2);
+  assert.ok(minuteEvalBuckets.every((b) => typeof b.baseline === 'number'));
+
+  assert.equal(st.byMode.news.baseline, null);
+  assert.equal(st.total.baseline, null);
 });

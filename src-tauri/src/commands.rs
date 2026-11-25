@@ -69,9 +69,12 @@ pub async fn get_day_info(
     state: State<'_, AppState>,
     code: String,
     date: String,
-) -> Result<DayInfo> {
+    as_of: Option<String>,
+) -> Result<Value> {
     execute(state, move |backend| {
-        backend.engine()?.day_info(&code, &date)
+        backend
+            .engine()?
+            .day_info_visible(&code, &date, as_of.as_deref())
     })
     .await
 }
@@ -81,9 +84,12 @@ pub async fn get_sentiment(
     state: State<'_, AppState>,
     start: String,
     end: String,
+    as_of: Option<String>,
 ) -> Result<Vec<Sentiment>> {
     execute(state, move |backend| {
-        backend.engine()?.sentiment(&start, &end)
+        backend
+            .engine()?
+            .sentiment_visible(&start, &end, as_of.as_deref())
     })
     .await
 }
@@ -265,6 +271,18 @@ pub async fn random_quiz(
         backend
             .engine()?
             .quiz(&mode, &pool, start.as_deref(), end.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pool_baseline(
+    state: State<'_, AppState>,
+    mode: String,
+    pool: String,
+) -> Result<PoolBaseline> {
+    execute(state, move |backend| {
+        backend.engine()?.pool_baseline(&mode, &pool)
     })
     .await
 }

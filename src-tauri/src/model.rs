@@ -161,6 +161,16 @@ pub struct Quiz {
     pub mode: String,
     pub code: String,
     pub date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolBaseline {
+    pub samples: usize,
+    pub up_rate: Option<f64>,
+    pub baseline: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -210,6 +220,10 @@ pub struct Outcome {
     pub next_open_ret: Option<f64>,
     pub next_close_ret: Option<f64>,
     pub correct: Option<bool>,
+    pub legacy_correct: Option<bool>,
+    pub scoring: &'static str,
+    pub threshold_pct: Option<f64>,
+    pub signed_ret: Option<f64>,
 }
 
 impl Outcome {
@@ -224,6 +238,10 @@ impl Outcome {
             next_open_ret: None,
             next_close_ret: None,
             correct: None,
+            legacy_correct: None,
+            scoring: "v2",
+            threshold_pct: Some(crate::engine::THRESHOLD_PCT),
+            signed_ret: None,
         }
     }
 }
@@ -239,26 +257,120 @@ pub struct JournalEntry {
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Counts {
     pub count: usize,
     pub evaluated: usize,
     pub correct: usize,
     pub accuracy: Option<f64>,
+    pub ci_low: Option<f64>,
+    pub ci_high: Option<f64>,
+    pub baseline_bull: Option<f64>,
+    pub baseline_bear: Option<f64>,
+    pub baseline: Option<f64>,
+    pub edge: Option<f64>,
+    pub verdict: Option<String>,
+    pub avg_signed_ret: Option<f64>,
+    pub avg_bull_ret: Option<f64>,
+    #[serde(skip)]
+    comparisons: usize,
+    #[serde(skip)]
+    up: usize,
+    #[serde(skip)]
+    signed_sum: f64,
+    #[serde(skip)]
+    bull_count: usize,
+    #[serde(skip)]
+    bull_sum: f64,
 }
 
 impl Counts {
-    pub fn add(&mut self, outcome: &Outcome) {
+    pub fn add(&mut self, outcome: &Outcome, action: &str, mode: &str) {
         self.count += 1;
-        self.evaluated += usize::from(outcome.available);
+        if !outcome.available {
+            return;
+        }
+        self.evaluated += 1;
         self.correct += usize::from(outcome.correct == Some(true));
-        self.accuracy = (self.evaluated > 0).then(|| self.correct as f64 / self.evaluated as f64);
+        let accuracy = self.correct as f64 / self.evaluated as f64;
+        self.accuracy = Some(accuracy);
+        let (low, high) = wilson_interval(self.correct, self.evaluated);
+        self.ci_low = Some(low);
+        self.ci_high = Some(high);
+        let comparison = if mode == "minute" {
+            outcome.next_open_ret
+        } else {
+            outcome.next_close_ret
+        };
+        if mode != "news"
+            && let (Some(comparison), Some(signed)) = (comparison, outcome.signed_ret)
+        {
+            self.comparisons += 1;
+            self.up += usize::from(comparison > crate::engine::THRESHOLD_PCT);
+            self.signed_sum += signed;
+            if matches!(action, "buy" | "hold") {
+                self.bull_count += 1;
+                self.bull_sum += comparison;
+            }
+        }
+        if self.comparisons == self.evaluated {
+            let bull = self.up as f64 / self.comparisons as f64;
+            let baseline = bull.max(1. - bull);
+            self.baseline_bull = Some(bull);
+            self.baseline_bear = Some(1. - bull);
+            self.baseline = Some(baseline);
+            self.edge = Some(accuracy - baseline);
+            self.avg_signed_ret = Some(self.signed_sum / self.comparisons as f64);
+            self.avg_bull_ret =
+                (self.bull_count > 0).then(|| self.bull_sum / self.bull_count as f64 - 0.2);
+            self.verdict = Some(
+                if self.evaluated < 30 {
+                    "insufficient"
+                } else if low > baseline {
+                    "better"
+                } else if high < baseline {
+                    "worse"
+                } else {
+                    "unclear"
+                }
+                .into(),
+            );
+        } else {
+            self.baseline_bull = None;
+            self.baseline_bear = None;
+            self.baseline = None;
+            self.edge = None;
+            self.verdict = None;
+            self.avg_signed_ret = None;
+            self.avg_bull_ret = None;
+        }
     }
+}
+
+fn wilson_interval(correct: usize, evaluated: usize) -> (f64, f64) {
+    let samples = evaluated as f64;
+    let accuracy = correct as f64 / samples;
+    let squared_z = 1.959963984540054_f64.powi(2);
+    let denominator = 1. + squared_z / samples;
+    let center = (accuracy + squared_z / (2. * samples)) / denominator;
+    let margin = (squared_z
+        * (accuracy * (1. - accuracy) / samples + squared_z / (4. * samples * samples)))
+        .sqrt()
+        / denominator;
+    ((center - margin).max(0.), (center + margin).min(1.))
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Assessment {
+    pub comprehensive: Counts,
+    pub special: Counts,
 }
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
     pub total: Counts,
+    pub assessment: Assessment,
     pub by_mode: BTreeMap<String, Counts>,
     pub by_action: BTreeMap<String, Counts>,
     pub by_sentiment: BTreeMap<String, Counts>,

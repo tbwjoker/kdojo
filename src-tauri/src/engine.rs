@@ -2,12 +2,38 @@ use crate::model::*;
 use crate::time::{cutoff, day, local, minute_bucket, timestamp};
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 use duckdb::{Connection, params};
+use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub type Result<T> = std::result::Result<T, String>;
+
+pub const THRESHOLD_PCT: f64 = 0.5;
+
+pub(crate) fn legacy_minute_pool(pool: &str) -> bool {
+    matches!(pool, "limitup" | "broken" | "first_board" | "board2plus")
+}
+
+fn pool_condition(mode: &str, pool: &str) -> Result<&'static str> {
+    valid_pool(pool)?;
+    match (mode, pool) {
+        ("daily" | "minute", "all") => Ok("true"),
+        ("daily", "limitup") => Ok("is_limit_up"),
+        ("daily", "broken") => Ok("broken"),
+        ("daily", "first_board") => Ok("first_board"),
+        ("daily", "board2plus") => Ok("board>=2"),
+        ("minute", "surge5") => Ok("pre_close>0 AND high>=pre_close*1.05"),
+        ("minute", "relay") => Ok("previous_limit_up"),
+        ("minute", "relay_surge") => {
+            Ok("previous_limit_up AND pre_close>0 AND high>=pre_close*1.05")
+        }
+        ("minute", _) => Err("该题池会泄漏当日结果，分时盲测请用冲高题/接力题".into()),
+        ("daily", _) => Err("日线模式不支持该题池".into()),
+        _ => Err("题目模式应为 daily 或 minute".into()),
+    }
+}
 
 pub fn data_error(error: impl std::fmt::Display) -> String {
     format!("读取本地数据失败：{error}")
@@ -26,7 +52,14 @@ pub fn valid_code(code: &str) -> Result<()> {
 pub(crate) fn valid_pool(pool: &str) -> Result<()> {
     if matches!(
         pool,
-        "all" | "limitup" | "broken" | "first_board" | "board2plus"
+        "all"
+            | "limitup"
+            | "broken"
+            | "first_board"
+            | "board2plus"
+            | "surge5"
+            | "relay"
+            | "relay_surge"
     ) {
         Ok(())
     } else {
@@ -95,6 +128,7 @@ pub struct Engine {
     meta: Meta,
     daily_cache: HashMap<(String, PathBuf), Arc<Vec<DailyRecord>>>,
     minute_cache: HashMap<(String, String), Arc<Vec<Bar>>>,
+    baseline_cache: HashMap<(String, String), PoolBaseline>,
 }
 
 impl Engine {
@@ -286,6 +320,7 @@ impl Engine {
             meta,
             daily_cache: HashMap::new(),
             minute_cache: HashMap::new(),
+            baseline_cache: HashMap::new(),
         })
     }
 
@@ -416,6 +451,43 @@ impl Engine {
 
     pub fn day_info(&mut self, code: &str, date: &str) -> Result<DayInfo> {
         Ok(self.daily_record(code, date)?.info)
+    }
+
+    pub fn day_info_visible(
+        &mut self,
+        code: &str,
+        date: &str,
+        as_of: Option<&str>,
+    ) -> Result<Value> {
+        let closed = crate::extras::after_close(date, as_of)?;
+        let info = self.day_info(code, date)?;
+        if closed {
+            return serde_json::to_value(info).map_err(data_error);
+        }
+        let as_of = crate::extras::datetime(as_of.expect("盘中查询必有时点"))?;
+        if local(as_of)?.date() < day(date)? {
+            return Err("不能查询光标之后交易日的个股信息".into());
+        }
+        Ok(serde_json::json!({
+            "date": info.date,
+            "preClose": info.pre_close,
+            "limitUp": info.limit_up,
+            "limitDown": info.limit_down,
+            "isSt": info.is_st,
+            "isLimitUp": null,
+            "touchedUp": null,
+            "broken": null,
+            "board": null,
+            "pctChg": null,
+            "turnover": null,
+            "turnoverFree": null,
+            "volumeRatio": null,
+            "pe": null,
+            "peTtm": null,
+            "pb": null,
+            "totalMv": null,
+            "circMv": null
+        }))
     }
 
     fn minute_month(&mut self, code: &str, month: &str) -> Result<Arc<Vec<Bar>>> {
@@ -630,6 +702,24 @@ impl Engine {
         Ok(rows)
     }
 
+    pub fn sentiment_visible(
+        &self,
+        start: &str,
+        end: &str,
+        as_of: Option<&str>,
+    ) -> Result<Vec<Sentiment>> {
+        let cutoff = as_of.map(crate::extras::datetime).transpose()?;
+        Ok(self
+            .sentiment(start, end)?
+            .into_iter()
+            .filter(|row| {
+                cutoff.is_none_or(|cutoff| {
+                    day(&row.date).is_ok_and(|date| timestamp(date, 15, 0) <= cutoff)
+                })
+            })
+            .collect())
+    }
+
     pub fn sentiment_overview(&self, bucket: &str) -> Result<Vec<SentimentOverview>> {
         if !matches!(bucket, "week" | "month") {
             return Err("bucket 应为 week 或 month".into());
@@ -697,6 +787,9 @@ impl Engine {
         if !self.sentiments.contains_key(date) {
             return Err("交易日不存在".into());
         }
+        if !crate::extras::after_close(date, as_of)? {
+            return Ok(Vec::new());
+        }
         let mut statement = self.connection.prepare("SELECT code,board,is_limit_up,broken,pct_chg,amount*1000,turnover,circ_mv*10000 FROM bars WHERE date=? AND (is_limit_up OR broken) ORDER BY board DESC,amount DESC,code").map_err(data_error)?;
         let rows = statement
             .query_map([date], |row| {
@@ -763,20 +856,13 @@ impl Engine {
         if let (Some(start), Some(end)) = (start, end) {
             date_range(start, end)?;
         }
-        let condition = match pool {
-            "all" => "true",
-            "limitup" => "is_limit_up",
-            "broken" => "broken",
-            "first_board" => "first_board",
-            "board2plus" => "board>=2",
-            _ => return Err("不支持的题池".into()),
-        };
+        let condition = pool_condition(mode, pool)?;
         let sql = match mode {
             "daily" => format!(
                 "WITH candidates AS (SELECT *,row_number() OVER(PARTITION BY code ORDER BY date) AS position,count(*) OVER(PARTITION BY code) AS total FROM bars) SELECT code,strftime(date,'%Y-%m-%d') FROM candidates WHERE position>=121 AND total-position>=30 AND {condition} AND (? IS NULL OR date>=?) AND (? IS NULL OR date<=?) ORDER BY random() LIMIT 1"
             ),
             "minute" => format!(
-                "SELECT flag.code,strftime(flag.date,'%Y-%m-%d') FROM flags flag JOIN minute_index metadata ON flag.code=metadata.code AND strftime(flag.date,'%Y-%m')=metadata.month AND flag.date BETWEEN metadata.first AND metadata.last WHERE {condition} AND (? IS NULL OR flag.date>=?) AND (? IS NULL OR flag.date<=?) ORDER BY random() LIMIT 100"
+                "WITH calendar AS (SELECT date,lag(date) OVER(ORDER BY date) AS previous_date FROM sentiment), candidates AS (SELECT current.code,current.date,current.high,current.pre_close,coalesce(previous.is_limit_up,false) AS previous_limit_up FROM daily current JOIN minute_index metadata ON current.code=metadata.code AND strftime(current.date,'%Y-%m')=metadata.month AND current.date BETWEEN metadata.first AND metadata.last JOIN calendar ON current.date=calendar.date LEFT JOIN flags previous ON previous.code=current.code AND previous.date=calendar.previous_date) SELECT code,strftime(date,'%Y-%m-%d') FROM candidates WHERE {condition} AND (? IS NULL OR date>=?) AND (? IS NULL OR date<=?) ORDER BY random() LIMIT 100"
             ),
             _ => return Err("题目模式应为 daily 或 minute".into()),
         };
@@ -791,17 +877,126 @@ impl Engine {
                 .map_err(data_error)?
         };
         for (code, date) in candidates {
-            if mode == "minute" && self.minute_day(&code, &date).is_err() {
-                continue;
-            }
+            let start_time = if mode == "minute" {
+                let minutes = match self.minute_day(&code, &date) {
+                    Ok(minutes) => minutes,
+                    Err(error) if error == "该股票或日期没有分钟数据" => continue,
+                    Err(error) => return Err(error),
+                };
+                if matches!(pool, "surge5" | "relay_surge") {
+                    let Some(previous_close) = self.day_info(&code, &date)?.pre_close else {
+                        continue;
+                    };
+                    let Some(first) = minutes.iter().find(|bar| {
+                        bar.high >= previous_close * 1.05 || bar.close >= previous_close * 1.05
+                    }) else {
+                        continue;
+                    };
+                    Some(local(first.t)?.format("%H:%M").to_string())
+                } else {
+                    Some("09:30".into())
+                }
+            } else {
+                None
+            };
             return Ok(Quiz {
                 quiz_id: uuid::Uuid::new_v4().to_string(),
                 mode: mode.into(),
                 code,
                 date,
+                start_time,
             });
         }
         Err("该区间和题池没有符合历史长度要求的题目".into())
+    }
+
+    pub fn pool_baseline(&mut self, mode: &str, pool: &str) -> Result<PoolBaseline> {
+        let condition = pool_condition(mode, pool)?;
+        let key = (mode.to_owned(), pool.to_owned());
+        if let Some(baseline) = self.baseline_cache.get(&key) {
+            return Ok(baseline.clone());
+        }
+        let daily_filter = if mode == "daily" {
+            let mut codes: Vec<_> = self.symbols.keys().collect();
+            codes.shuffle(&mut StdRng::seed_from_u64(5));
+            codes.truncate(128);
+            format!(
+                "code IN ({})",
+                codes
+                    .into_iter()
+                    .map(|code| format!("'{code}'"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        } else {
+            let Some(range) = &self.meta.minute_range else {
+                let result = PoolBaseline {
+                    samples: 0,
+                    up_rate: None,
+                    baseline: None,
+                };
+                self.baseline_cache.insert(key, result.clone());
+                return Ok(result);
+            };
+            let last = self
+                .sentiments
+                .range((
+                    std::ops::Bound::Excluded(range[1].clone()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map_or(&range[1], |(date, _)| date);
+            format!("date BETWEEN DATE '{}' AND DATE '{last}'", range[0])
+        };
+        let next_price = if mode == "minute" { "open" } else { "close" };
+        let flags_join = if mode == "daily" && pool != "all" {
+            format!(
+                "JOIN (SELECT DISTINCT code,date FROM flags WHERE {daily_filter} AND {condition}) selected ON selected.code=current.code AND selected.date=current.date"
+            )
+        } else if matches!(pool, "relay" | "relay_surge") {
+            "JOIN (SELECT DISTINCT code,date FROM flags WHERE is_limit_up) previous ON previous.code=current.code AND previous.date=calendar.previous_date".into()
+        } else {
+            String::new()
+        };
+        let minute_join = if mode == "minute" {
+            "SEMI JOIN minute_index metadata ON current.code=metadata.code AND date_trunc('month',current.date)=CAST(metadata.month||'-01' AS DATE) AND current.date BETWEEN metadata.first AND metadata.last"
+        } else {
+            ""
+        };
+        let surge_filter = if matches!(pool, "surge5" | "relay_surge") {
+            "AND current.pre_close>0 AND current.high>=current.pre_close*1.05"
+        } else {
+            ""
+        };
+        let sample = if mode == "daily" {
+            "USING SAMPLE reservoir(200000 ROWS) REPEATABLE (5)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "WITH calendar AS (SELECT date,lag(date) OVER(ORDER BY date) AS previous_date,lead(date) OVER(ORDER BY date) AS next_date FROM sentiment), records AS (SELECT code,date,first(close) AS close,first({next_price}) AS price,first(high) AS high,first(pre_close) AS pre_close FROM daily WHERE {daily_filter} GROUP BY code,date), sequenced AS (SELECT *,lead(date) OVER history AS following_date,lead(price) OVER history AS following_price FROM records WINDOW history AS (PARTITION BY code ORDER BY date)), eligible AS (SELECT round((current.following_price/current.close-1)*100,10) AS comparison FROM sequenced current JOIN calendar ON calendar.date=current.date AND calendar.next_date=current.following_date {flags_join} {minute_join} WHERE current.close>0 AND isfinite(current.close) AND current.following_price>0 AND isfinite(current.following_price) {surge_filter}), sampled AS (SELECT * FROM eligible {sample}) SELECT count(*),avg(CASE WHEN comparison>{THRESHOLD_PCT} THEN 1.0 ELSE 0.0 END) FROM sampled"
+        );
+        self.connection
+            .execute_batch("SET threads=8")
+            .map_err(data_error)?;
+        let result = self
+            .connection
+            .query_row(&sql, [], |row| {
+                let samples = row.get::<_, usize>(0)?;
+                let up_rate = finite(row, 1)?;
+                Ok(PoolBaseline {
+                    samples,
+                    up_rate,
+                    baseline: up_rate.map(|rate| rate.max(1. - rate)),
+                })
+            })
+            .map_err(data_error);
+        self.connection
+            .execute_batch("SET threads=2")
+            .map_err(data_error)?;
+        let result = result?;
+        self.baseline_cache.insert(key, result.clone());
+        Ok(result)
     }
 
     pub fn validate_entry(&mut self, entry: &JournalInput) -> Result<()> {
@@ -819,7 +1014,10 @@ impl Engine {
             return Err("个股地位应为 leader、follower、laggard 或 unknown".into());
         }
         if !matches!(entry.mode.as_str(), "daily" | "minute" | "free" | "news")
-            || !matches!(entry.action.as_str(), "buy" | "sell" | "hold" | "flat")
+            || !matches!(
+                entry.action.as_str(),
+                "buy" | "sell" | "hold" | "flat" | "watch"
+            )
             || !(1..=5).contains(&entry.confidence)
             || entry.note.chars().count() > 10000
             || entry
@@ -907,13 +1105,16 @@ impl Engine {
         if !price.is_finite() || price <= 0. {
             return Ok(Outcome::unavailable());
         }
-        let open_ret = (next.bar.open / price - 1.) * 100.;
-        let close_ret = (next.bar.close / price - 1.) * 100.;
+        let open_ret = ((next.bar.open / price - 1.) * 1e12).round() / 1e10;
+        let close_ret = ((next.bar.close / price - 1.) * 1e12).round() / 1e10;
         let comparison = if entry.mode == "minute" {
             open_ret
         } else {
             close_ret
         };
+        if !comparison.is_finite() {
+            return Ok(Outcome::unavailable());
+        }
         let bullish = matches!(entry.action.as_str(), "buy" | "hold");
         Ok(Outcome {
             available: true,
@@ -925,10 +1126,18 @@ impl Engine {
             next_open_ret: Some(open_ret),
             next_close_ret: Some(close_ret),
             correct: Some(if bullish {
+                comparison > THRESHOLD_PCT
+            } else {
+                comparison <= THRESHOLD_PCT
+            }),
+            legacy_correct: Some(if bullish {
                 comparison > 0.
             } else {
                 comparison <= 0.
             }),
+            scoring: "v2",
+            threshold_pct: Some(THRESHOLD_PCT),
+            signed_ret: Some(if bullish { comparison } else { -comparison }),
         })
     }
 

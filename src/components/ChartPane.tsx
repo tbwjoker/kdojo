@@ -77,6 +77,10 @@ interface ChartPaneProps {
     anchorDate: string;
     mode: QuizMode;
   } | null;
+  /** Optional intraday forming bar appended to daily context chart (strictly <= cursorTime, never EOD) */
+  formingBar?: Bar | null;
+  /** Optional HUD badge label for forming bar (e.g. '截至 10:15') */
+  formingCursorLabel?: string;
   /** Simulated trade markers plotted on chart during replay/blind */
   tradeMarks?: SimTradeMark[];
   /** Notify parent on activation, latest bar loaded, or symbol name resolved */
@@ -150,6 +154,50 @@ function klineToBar(k: KLineData): Bar {
   };
 }
 
+/** Build cumulative intraday HUD bar from 09:30 up to endIdx (strictly <= cursor, never EOD) */
+function buildCumulativeTimeHudBar(
+  list: KLineData[],
+  endIdx: number,
+  preClose?: number
+): Bar | null {
+  if (list.length === 0 || endIdx < 0) return null;
+  const clamped = Math.min(list.length - 1, endIdx);
+  const first = list[0];
+  const cur = list[clamped];
+  let high = first.high;
+  let low = first.low;
+  let volume = 0;
+  let amount = 0;
+  for (let i = 0; i <= clamped; i++) {
+    const k = list[i];
+    if (k.high > high) high = k.high;
+    if (k.low < low) low = k.low;
+    volume += Number(k.volume ?? 0);
+    amount += Number(k.amount ?? k.turnover ?? 0);
+  }
+  return {
+    t: cur.timestamp,
+    open: first.open,
+    high,
+    low,
+    close: cur.close,
+    volume,
+    amount,
+    preClose,
+    isLimitUp: false,
+    board: 0,
+  };
+}
+
+function sanitizeFormingBar(bar: Bar): Bar {
+  return {
+    ...bar,
+    isLimitUp: false,
+    board: 0,
+    turnover: undefined,
+  };
+}
+
 const USER_DRAWING_GROUP = 'user_drawings';
 const TIME_SHARING_TOTAL_BARS = 241;
 const DEFAULT_OFFSET_RIGHT_PX = 48;
@@ -182,6 +230,8 @@ export function ChartPane({
   onPickReplayBar,
   onCancelPicking,
   blindMask = null,
+  formingBar = null,
+  formingCursorLabel,
   tradeMarks = [],
   onActivate,
   onDataLoaded,
@@ -198,6 +248,7 @@ export function ChartPane({
   const userZoomByPeriodRef = useRef<Partial<Record<ChartPeriod, number>>>({});
   const timeZoomedByUserRef = useRef(false);
   const appliedInitialViewportRef = useRef(false);
+  const hoveringRef = useRef(false);
 
   // Latest props inside refs for KLineChart closures
   const configRef = useRef(config);
@@ -210,6 +261,8 @@ export function ChartPane({
   endParamRef.current = endParam;
   const blindMaskRef = useRef(blindMask);
   blindMaskRef.current = blindMask;
+  const formingBarRef = useRef<Bar | null>(formingBar ?? null);
+  formingBarRef.current = formingBar ?? null;
   const pickingRef = useRef(pickingReplayStart);
   pickingRef.current = pickingReplayStart;
   const onPickRef = useRef(onPickReplayBar);
@@ -446,6 +499,32 @@ export function ChartPane({
             bars = bars.filter((b) => b.t < params.timestamp!);
           }
 
+          // For daily context chart with an intraday forming bar, never allow EOD bar on forming date;
+          // append the cursor-derived forming bar and align historical qfq scale on ex-dividend days.
+          if (params.type === 'init' && cfg.period === '1d' && formingBarRef.current) {
+            const safeForming = sanitizeFormingBar(formingBarRef.current);
+            const formingDate = msToShanghaiDate(safeForming.t);
+            bars = bars.filter((b) => msToShanghaiDate(b.t) < formingDate);
+            if (bars.length > 0 && safeForming.preClose && safeForming.preClose > 0) {
+              const lastHist = bars[bars.length - 1];
+              if (
+                lastHist.close > 0 &&
+                Math.abs(safeForming.preClose - lastHist.close) / lastHist.close > 0.005
+              ) {
+                const mult = safeForming.preClose / lastHist.close;
+                bars = bars.map((b) => ({
+                  ...b,
+                  open: Math.round(b.open * mult * 100) / 100,
+                  high: Math.round(b.high * mult * 100) / 100,
+                  low: Math.round(b.low * mult * 100) / 100,
+                  close: Math.round(b.close * mult * 100) / 100,
+                  preClose: b.preClose ? Math.round(b.preClose * mult * 100) / 100 : undefined,
+                }));
+              }
+            }
+            bars = [...bars, safeForming];
+          }
+
           // For 'time' (日内分时), keep only bars from the active trading day
           let tsExt: TimeSharingExtendData | null = null;
           if (cfg.period === 'time' && bars.length > 0) {
@@ -485,7 +564,11 @@ export function ChartPane({
             setResolvedName(resp.name);
             const last = bars.length > 0 ? bars[bars.length - 1] : null;
             const prev = bars.length > 1 ? bars[bars.length - 2] : null;
-            setHudBar(last);
+            if (cfg.period === 'time' && klineBars.length > 0) {
+              setHudBar(buildCumulativeTimeHudBar(klineBars, klineBars.length - 1, tsExt?.preClose));
+            } else {
+              setHudBar(last);
+            }
             setPrevCloseForHud(
               tsExt?.preClose ?? last?.preClose ?? prev?.close ?? null
             );
@@ -564,21 +647,33 @@ export function ChartPane({
     // Crosshair move -> live OHLCV HUD
     chart.subscribeAction('onCrosshairChange', (raw) => {
       const ch = raw as Crosshair | undefined;
+      const list = chart.getDataList();
+      const isTime = configRef.current.period === 'time';
       if (ch && ch.kLineData) {
+        hoveringRef.current = true;
         const b = klineToBar(ch.kLineData);
-        setHudBar(b);
-        const list = chart.getDataList();
         const idx = ch.dataIndex ?? -1;
+        if (isTime && idx >= 0 && list.length > 0) {
+          setHudBar(buildCumulativeTimeHudBar(list, idx, timeSharingExtRef.current?.preClose));
+        } else {
+          setHudBar(b);
+        }
         const prev = idx > 0 ? list[idx - 1] : null;
         setPrevCloseForHud(
           timeSharingExtRef.current?.preClose ?? b.preClose ?? prev?.close ?? null
         );
         onHoverBarRef.current?.(b);
       } else {
-        const list = chart.getDataList();
+        hoveringRef.current = false;
         const last = list.length > 0 ? klineToBar(list[list.length - 1]) : null;
         const prev = list.length > 1 ? list[list.length - 2] : null;
-        setHudBar(last);
+        if (isTime && list.length > 0) {
+          setHudBar(
+            buildCumulativeTimeHudBar(list, list.length - 1, timeSharingExtRef.current?.preClose)
+          );
+        } else {
+          setHudBar(last);
+        }
         setPrevCloseForHud(
           timeSharingExtRef.current?.preClose ?? last?.preClose ?? prev?.close ?? null
         );
@@ -651,16 +746,26 @@ export function ChartPane({
         if (cb) {
           cb(barToKLine(bar));
         }
-        setHudBar(bar);
         if (chart) {
           const list = chart.getDataList();
-          if (configRef.current.period === 'time' && !timeZoomedByUserRef.current) {
-            applyViewportForPeriod(chart, 'time', list.length);
+          if (configRef.current.period === 'time') {
+            if (!timeZoomedByUserRef.current) {
+              applyViewportForPeriod(chart, 'time', list.length);
+            }
+            if (!hoveringRef.current && list.length > 0) {
+              setHudBar(
+                buildCumulativeTimeHudBar(list, list.length - 1, timeSharingExtRef.current?.preClose)
+              );
+            }
+          } else if (!hoveringRef.current) {
+            setHudBar(bar);
           }
           const prev = list.length > 1 ? list[list.length - 2] : null;
           setPrevCloseForHud(
             timeSharingExtRef.current?.preClose ?? bar.preClose ?? prev?.close ?? null
           );
+        } else {
+          setHudBar(bar);
         }
       },
     };
@@ -757,6 +862,24 @@ export function ChartPane({
       chart.resetData();
     }
   }, [config.code, config.period, config.adjust, reloadNonce]);
+
+  // Live-update intraday forming bar on daily context pane without full reset
+  useEffect(() => {
+    if (config.period !== '1d' || !formingBar) return;
+    const chart = chartRef.current;
+    const cb = streamCbRef.current;
+    if (!chart || !cb) return;
+    const list = chart.getDataList();
+    if (list.length === 0) return;
+    const safeForming = sanitizeFormingBar(formingBar);
+    cb(barToKLine(safeForming));
+    if (!hoveringRef.current) {
+      setHudBar(safeForming);
+      const updated = chart.getDataList();
+      const prev = updated.length > 1 ? updated[updated.length - 2] : null;
+      setPrevCloseForHud(safeForming.preClose ?? prev?.close ?? null);
+    }
+  }, [config.period, formingBar]);
 
   // Sync Main & Sub Indicators + Custom Indicators (LIMIT_UP_MARK, TIMESHARING_LINES, REPLAY_TRADES)
   useEffect(() => {
@@ -962,7 +1085,7 @@ export function ChartPane({
       <TopProgressBar active={loading} />
 
       {/* Clean TradingView-style OHLCV Info Bar */}
-      <div class="chart-hud">
+      <div class="chart-hud" data-testid={`chart-hud-${config.id}`}>
         <span class="hud-identity">
           {isBlindHidden ? (
             <>
@@ -977,7 +1100,12 @@ export function ChartPane({
           )}
           <span class="hud-pill">{periodLabel}</span>
           <span class="hud-pill">{ADJUST_LABELS[config.adjust]}</span>
-          {hudBar?.isLimitUp && (
+          {formingCursorLabel && formingBar && hudBar?.t === formingBar.t && (
+            <span class="badge badge-warn num" data-testid="forming-bar-badge">
+              {formingCursorLabel}
+            </span>
+          )}
+          {hudBar?.isLimitUp && !(formingBar && hudBar.t === formingBar.t) && (
             <span class="badge badge-up">
               {hudBar.board && hudBar.board >= 2 ? `${hudBar.board}连板` : '涨停'}
             </span>
@@ -988,13 +1116,15 @@ export function ChartPane({
           <>
             <span class="hud-sep" />
             <span class="hud-ohlc">
-              {!isBlindHidden && (
+              {!isBlindHidden ? (
                 <span class="hud-time">
                   {isIntradayPeriod(config.period)
                     ? msToShanghaiDateTime(hudBar.t)
                     : msToShanghaiDate(hudBar.t)}
                 </span>
-              )}
+              ) : config.period === 'time' ? (
+                <span class="hud-time">{msToShanghaiTime(hudBar.t)}</span>
+              ) : null}
               <span class="hud-kv">
                 开<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.open)}</b>
               </span>
@@ -1016,7 +1146,7 @@ export function ChartPane({
               <span class="hud-kv">
                 额<b>{formatAmount(hudBar.amount)}</b>
               </span>
-              {hudBar.turnover !== undefined && (
+              {hudBar.turnover !== undefined && !(formingBar && hudBar.t === formingBar.t) && (
                 <span class="hud-kv">
                   换<b>{hudBar.turnover.toFixed(2)}%</b>
                 </span>

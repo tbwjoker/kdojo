@@ -554,10 +554,10 @@ export function ReplayBar({
               type="button"
               class={`btn btn-sm ${blind.showDailyContext ? 'btn-active' : ''}`}
               onClick={onBlindToggleDailyContext}
-              {...tip('并排显示截至昨日的前 60 日日 K 线参考', undefined, 'top')}
+              {...tip('并排显示历史日K线与当日截至光标的实时K线（无收盘泄漏）', undefined, 'top')}
             >
               <Columns2 size={12} strokeWidth={1.8} />
-              前60日K线
+              日K参考
             </button>
           )}
 

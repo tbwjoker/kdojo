@@ -1,6 +1,7 @@
 import type { CandleType } from 'klinecharts';
 import type {
   AdjustMode,
+  Bar,
   ChartPeriod,
   JournalAction,
   MistakeReview,
@@ -112,6 +113,10 @@ export interface BlindStepRecord {
   role?: StockRole;
   nextOpenRet: number | null;
   nextCloseRet: number | null;
+  signedRet?: number | null;
+  thresholdPct?: number | null;
+  legacyCorrect?: boolean | null;
+  scoring?: string | null;
   correct: boolean | null;
   journalId?: number;
 }
@@ -120,6 +125,7 @@ export interface BlindSession {
   quizId: string;
   mode: QuizMode;
   pool: QuizPool;
+  startTime?: string;
   tags?: string[];
   code: string;
   name: string;
@@ -130,6 +136,8 @@ export interface BlindSession {
   cursorEnd: string;
   cursorMs: number;
   lastClose: number;
+  /** Intraday forming daily bar aggregated strictly from 1m bars <= cursorTime (minute mode only) */
+  formingBar?: Bar | null;
   stepIdx: number;
   maxSteps: number;
   playing: boolean;
@@ -139,7 +147,7 @@ export interface BlindSession {
   timeline: Array<{ ms: number; end: string; date: string; time?: string; open: number; close: number }>;
   records: BlindStepRecord[];
   account: SimAccountState;
-  showDailyContext?: boolean; // For minute blind test: optional prev-60d daily split
+  showDailyContext?: boolean; // For minute blind test: optional daily context with today's forming bar
   hideThemes?: boolean; // Advanced mode: hide plates.name during blind test
   mistakeReview?: {
     entryId: number;

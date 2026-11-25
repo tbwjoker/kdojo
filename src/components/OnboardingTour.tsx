@@ -70,7 +70,7 @@ export const ONBOARDING_STEPS: TourStep[] = [
     target: '[data-tour="blind"]',
     placement: 'bottom',
     title: '无泄密盲测盘感训练',
-    body: '随机抽题并隐藏代码、名称与真实日期，支持日线和分时盲测；每步用 B/H/S/F 快速判断，结束后揭晓结果并统计胜率。',
+    body: '随机抽题并隐藏代码、名称与真实日期，支持日线和分时盲测；每步用 B/H/S/F 快速判断，结束后揭晓结果并统计正确率。',
   },
   {
     id: 'guide',

@@ -25,6 +25,7 @@ import type {
   NewsStats,
   OverviewBucket,
   PhaseCheckin,
+  PoolBaseline,
   QuizInfo,
   QuizMode,
   QuizPool,
@@ -234,6 +235,11 @@ export const backend = {
   }): Promise<QuizInfo> {
     if (!isTauriEnv()) return mockApi.randomQuiz(params);
     return tauriInvoke<QuizInfo>('random_quiz', params);
+  },
+
+  poolBaseline(mode: QuizMode, pool: QuizPool): Promise<PoolBaseline> {
+    if (!isTauriEnv()) return mockApi.poolBaseline(mode, pool);
+    return tauriInvoke<PoolBaseline>('pool_baseline', { mode, pool });
   },
 
   journalAdd(entry: JournalEntryInput): Promise<{ id: number }> {

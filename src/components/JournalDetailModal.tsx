@@ -1,17 +1,21 @@
 import { useEffect, useState } from 'preact/hooks';
-import { Check, FileText, Trash2, X } from 'lucide-preact';
+import { Check, FileText, Info, Trash2, X } from 'lucide-preact';
 import { backend } from '../api/backend';
 import type { JournalEntry, JournalOutcome } from '../api/types';
 import {
   ACTION_LABELS,
+  DEFAULT_THRESHOLD_PCT,
   MODE_LABELS,
   PHASE_LABELS,
-  POOL_LABELS,
   ROLE_LABELS,
   actionBadgeClass,
   formatPct,
+  formatPoolLabel,
   formatPrice,
   formatRatePct,
+  formatScoringDiffNote,
+  formatThresholdRule,
+  isLegacyMinutePool,
   pctColorClass,
   phaseBadgeClass,
   roleBadgeClass,
@@ -60,6 +64,8 @@ export function JournalDetailModal({
 
   if (!entry) return null;
 
+  const scoringDiffNote = formatScoringDiffNote(outcome);
+
   return (
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal-box" onClick={(e) => e.stopPropagation()}>
@@ -96,7 +102,7 @@ export function JournalDetailModal({
             </div>
             <div class="kv-card">
               <div class="kv-label">评估结果</div>
-              <div style={{ marginTop: '4px' }}>
+              <div style={{ marginTop: '4px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 {loading && !outcome ? (
                   <div class="kd-skeleton" style={{ width: '76px', height: '18px' }} />
                 ) : outcome?.correct === true ? (
@@ -112,7 +118,17 @@ export function JournalDetailModal({
                 ) : (
                   <span class="badge badge-muted">暂不可评估</span>
                 )}
+                {outcome?.signedRet != null && (
+                  <span class={`num ${pctColorClass(outcome.signedRet)}`} style={{ fontSize: '12px', fontWeight: 600 }}>
+                    判断收益 {formatPct(outcome.signedRet)}
+                  </span>
+                )}
               </div>
+              {scoringDiffNote && (
+                <div class="scoring-diff-note" style={{ marginTop: '5px' }} data-testid="journal-scoring-diff">
+                  {scoringDiffNote}
+                </div>
+              )}
             </div>
             <div class="kv-card">
               <div class="kv-label">参考成交价 ({outcome?.executionTime ?? '--'})</div>
@@ -136,6 +152,17 @@ export function JournalDetailModal({
             </div>
           </div>
 
+          {entry.mode !== 'news' && (
+            <div class="rule-callout" data-testid="journal-detail-rule">
+              <Info size={13} strokeWidth={1.9} style={{ flexShrink: 0 }} />
+              <span>
+                <strong>判定规则：</strong>
+                {formatThresholdRule(outcome?.thresholdPct ?? DEFAULT_THRESHOLD_PCT)}
+                ；看空/观望在 ≤ +{outcome?.thresholdPct ?? DEFAULT_THRESHOLD_PCT}% 时算对。
+              </span>
+            </div>
+          )}
+
           {(entry.sentimentPhase || entry.role || entry.pool || (entry.tags && entry.tags.length > 0)) && (
             <div class="kv-card">
               <div class="kv-label">训练标签与分类</div>
@@ -152,8 +179,11 @@ export function JournalDetailModal({
                 )}
                 {entry.pool && (
                   <span class="badge badge-muted">
-                    出题池：{POOL_LABELS[entry.pool] ?? entry.pool}
+                    出题池：{formatPoolLabel(entry.pool, { short: true })}
                   </span>
+                )}
+                {isLegacyMinutePool(entry.pool, entry.mode) && (
+                  <span class="badge badge-warn">旧题池（含结果信息）</span>
                 )}
                 {entry.tags?.map((t) => (
                   <span key={t} class="badge badge-muted mono">
