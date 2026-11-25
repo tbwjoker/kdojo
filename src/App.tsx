@@ -1,51 +1,1600 @@
-import { useState } from "preact/hooks";
-import preactLogo from "./assets/preact.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { CandleType } from 'klinecharts';
+import { backend } from './api/backend';
+import type {
+  AdjustMode,
+  Bar,
+  ChartPeriod,
+  JournalAction,
+  JournalEntry,
+  JournalStats,
+  MetaInfo,
+  QuizMode,
+  QuizPool,
+  Settings,
+  SymbolItem,
+  WatchlistItem,
+} from './api/types';
+import { BlindLaunchModal, BlindRevealModal } from './components/BlindTestModal';
+import { BottomPanel } from './components/BottomPanel';
+import { ChartPane, type ChartPaneHandle } from './components/ChartPane';
+import { DrawingToolbar } from './components/DrawingToolbar';
+import { FirstRunWizard } from './components/FirstRunWizard';
+import { IndicatorModal } from './components/IndicatorModal';
+import { JournalDetailModal } from './components/JournalDetailModal';
+import { ReplayBar } from './components/ReplayBar';
+import { RightPanel } from './components/RightPanel';
+import { SettingsModal } from './components/SettingsModal';
+import { SymbolSearchModal } from './components/SymbolSearchModal';
+import { TopToolbar } from './components/TopToolbar';
+import { SentimentPage } from './pages/SentimentPage';
+import { StatsPage } from './pages/StatsPage';
+import type {
+  AppView,
+  BlindSession,
+  BottomTab,
+  ChartPaneConfig,
+  DrawingToolId,
+  LayoutMode,
+  ReplaySession,
+  RightTab,
+  ToastMessage,
+} from './state/types';
+import { DEFAULT_MAIN_INDICATORS, DEFAULT_SUB_INDICATORS } from './utils/chartSetup';
+import {
+  chartPeriodToBackend,
+  getAShareMinuteTimes,
+  isIntradayPeriod,
+  msToShanghaiDate,
+  msToShanghaiTime,
+  shanghaiToMs,
+  shiftCalendarDays,
+} from './utils/format';
+import { createInitialAccount, fillPendingOrderAtOpen, getAccountSummary } from './utils/simAccount';
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
-
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+function buildIntradaySlotsForPeriod(period: ChartPeriod): string[] {
+  if (period === 'time' || period === '1m') return getAShareMinuteTimes();
+  const span =
+    period === '5m' ? 5 : period === '15m' ? 15 : period === '30m' ? 30 : 60;
+  const slots: string[] = [];
+  for (let m = 9 * 60 + 30 + span; m <= 11 * 60 + 30; m += span) {
+    slots.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
   }
-
-  return (
-    <main class="container">
-      <h1>Welcome to Tauri + Preact</h1>
-
-      <div class="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" class="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" class="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://preactjs.com" target="_blank">
-          <img src={preactLogo} class="logo preact" alt="Preact logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and Preact logos to learn more.</p>
-
-      <form
-        class="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onInput={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
-  );
+  for (let m = 13 * 60 + span; m <= 15 * 60; m += span) {
+    slots.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+  }
+  return slots;
 }
 
-export default App;
+function buildHigherPeriodDays(days: string[], period: '1w' | '1M'): string[] {
+  const map = new Map<string, string>();
+  for (const d of days) {
+    let key: string;
+    if (period === '1M') {
+      key = d.slice(0, 7);
+    } else {
+      const dt = new Date(`${d}T00:00:00Z`);
+      const dow = dt.getUTCDay() || 7;
+      dt.setUTCDate(dt.getUTCDate() - (dow - 1));
+      key = dt.toISOString().slice(0, 10);
+    }
+    map.set(key, d);
+  }
+  return Array.from(map.values());
+}
+
+function createDefaultPanes(): ChartPaneConfig[] {
+  const presets: Array<{ id: string; code: string; name: string; period: ChartPeriod }> = [
+    { id: 'pane-0', code: '601127.SH', name: '赛力斯', period: '1d' },
+    { id: 'pane-1', code: '300750.SZ', name: '宁德时代', period: '5m' },
+    { id: 'pane-2', code: '300059.SZ', name: '东方财富', period: '1d' },
+    { id: 'pane-3', code: '688981.SH', name: '中芯国际', period: '15m' },
+  ];
+  return presets.map((p) => ({
+    ...p,
+    adjust: 'qfq',
+    candleType: 'candle_solid',
+    showLimitUpMark: true,
+    mainIndicators: DEFAULT_MAIN_INDICATORS.map((x) => ({ ...x, calcParams: [...x.calcParams] })),
+    subIndicators: DEFAULT_SUB_INDICATORS.map((x) => ({ ...x, calcParams: [...x.calcParams] })),
+  }));
+}
+
+export default function App() {
+  // Boot & Settings
+  const [booting, setBooting] = useState(true);
+  const [settings, setSettings] = useState<Settings>({
+    dataDir: null,
+    theme: 'dark',
+    upColor: 'red',
+  });
+  const [meta, setMeta] = useState<MetaInfo | null>(null);
+  const [forceWizard, setForceWizard] = useState(false);
+
+  // Navigation & Layout
+  const [view, setView] = useState<AppView>('chart');
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('1');
+  const [panes, setPanes] = useState<ChartPaneConfig[]>(createDefaultPanes);
+  const [activePaneId, setActivePaneId] = useState<string>('pane-0');
+  const [rightOpen, setRightOpen] = useState(true);
+  const [rightTab, setRightTab] = useState<RightTab>('watchlist');
+  const [bottomOpen, setBottomOpen] = useState(true);
+  const [bottomTab, setBottomTab] = useState<BottomTab>('journal');
+  const [bottomHeight, setBottomHeight] = useState(206);
+
+  // Drawing rail state
+  const [drawingTool, setDrawingTool] = useState<DrawingToolId>('cursor');
+  const [magnet, setMagnet] = useState(true);
+  const [drawingsLocked, setDrawingsLocked] = useState(false);
+  const [drawingsHidden, setDrawingsHidden] = useState(false);
+
+  // Chart data tracking & handles
+  const paneHandlesRef = useRef<Map<string, ChartPaneHandle>>(new Map());
+  const [paneReloadNonce, setPaneReloadNonce] = useState<Record<string, number>>({});
+  const [latestBarDateByPane, setLatestBarDateByPane] = useState<Record<string, string>>({});
+  const [prevTradingDayCache, setPrevTradingDayCache] = useState<Record<string, string>>({});
+
+  // Watchlist & Journal
+  const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
+  const [journalStats, setJournalStats] = useState<JournalStats | null>(null);
+  const [journalLoading, setJournalLoading] = useState(false);
+  const [selectedJournalEntry, setSelectedJournalEntry] = useState<JournalEntry | null>(null);
+
+  // Modals
+  const [searchModal, setSearchModal] = useState<{
+    open: boolean;
+    initialQuery: string;
+    mode: 'switch' | 'watchlist';
+  }>({ open: false, initialQuery: '', mode: 'switch' });
+  const [indicatorModalOpen, setIndicatorModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [blindLaunchOpen, setBlindLaunchOpen] = useState(false);
+  const [blindLaunchLoading, setBlindLaunchLoading] = useState(false);
+  const [blindRevealOpen, setBlindRevealOpen] = useState(false);
+  const [lastBlindOpts, setLastBlindOpts] = useState<{
+    mode: QuizMode;
+    pool: QuizPool;
+    start?: string;
+    end?: string;
+    maxSteps: number;
+  }>({ mode: 'daily', pool: 'all', maxSteps: 20 });
+
+  // Bar Replay & Blind Test sessions
+  const [replay, setReplay] = useState<ReplaySession | null>(null);
+  const [blind, setBlind] = useState<BlindSession | null>(null);
+  const [blindConfidence, setBlindConfidence] = useState<number>(3);
+  const steppingRef = useRef(false);
+
+  // Toasts
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const pushToast = useCallback((text: string, type: ToastMessage['type'] = 'info') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-3), { id, type, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3200);
+  }, []);
+
+  const activePane = useMemo(
+    () => panes.find((p) => p.id === activePaneId) ?? panes[0],
+    [panes, activePaneId]
+  );
+
+  const visiblePanes = useMemo(() => {
+    if (replay || blind) return [activePane];
+    const count = layoutMode === '1' ? 1 : layoutMode === '2' ? 2 : 4;
+    return panes.slice(0, count);
+  }, [panes, layoutMode, replay, blind, activePane]);
+
+  const bumpPaneReload = useCallback((paneId: string) => {
+    setPaneReloadNonce((prev) => ({ ...prev, [paneId]: (prev[paneId] ?? 0) + 1 }));
+  }, []);
+
+  const updateActivePane = useCallback(
+    (patch: Partial<ChartPaneConfig>) => {
+      setPanes((prev) =>
+        prev.map((p) => (p.id === activePaneId ? { ...p, ...patch } : p))
+      );
+    },
+    [activePaneId]
+  );
+
+  // Apply theme to HTML root
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', settings.theme);
+  }, [settings.theme]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    setJournalLoading(true);
+    try {
+      const [m, wl, jl, js] = await Promise.all([
+        backend.getMeta(),
+        backend.watchlistGet().catch(() => [] as WatchlistItem[]),
+        backend.journalList(200).catch(() => [] as JournalEntry[]),
+        backend.journalStats().catch(() => null),
+      ]);
+      setMeta(m);
+      setWatchlist(wl);
+      setJournalEntries(jl);
+      setJournalStats(js);
+      // Sync initial pane-0 to first watchlist item if available
+      if (wl.length > 0) {
+        setPanes((prev) =>
+          prev.map((p, idx) =>
+            wl[idx] ? { ...p, code: wl[idx].code, name: wl[idx].name } : p
+          )
+        );
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '加载基础数据失败', 'error');
+    } finally {
+      setJournalLoading(false);
+    }
+  }, [pushToast]);
+
+  const refreshJournal = useCallback(async () => {
+    setJournalLoading(true);
+    try {
+      const [jl, js] = await Promise.all([backend.journalList(200), backend.journalStats()]);
+      setJournalEntries(jl);
+      setJournalStats(js);
+    } catch {
+      // ignore
+    } finally {
+      setJournalLoading(false);
+    }
+  }, []);
+
+  // Boot app: check settings -> wizard or main desktop
+  useEffect(() => {
+    let alive = true;
+    backend
+      .getSettings()
+      .then(async (s) => {
+        if (!alive) return;
+        setSettings(s);
+        if (s.dataDir) {
+          await loadWorkspaceData();
+        }
+      })
+      .catch((err) => {
+        if (alive) pushToast(err instanceof Error ? err.message : '初始化设置失败', 'error');
+      })
+      .finally(() => {
+        if (alive) setBooting(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [loadWorkspaceData, pushToast]);
+
+  // Register imperative pane handles
+  const registerPaneHandle = useCallback((paneId: string, handle: ChartPaneHandle | null) => {
+    if (handle) paneHandlesRef.current.set(paneId, handle);
+    else paneHandlesRef.current.delete(paneId);
+  }, []);
+
+  // Compute cursorDate & sentimentDate strictly honoring Replay / Blind rules
+  const cursorDate = useMemo(() => {
+    if (blind) return blind.cursorDate;
+    if (replay && replay.phase === 'active') return replay.cursorDate;
+    return latestBarDateByPane[activePane.id] ?? meta?.dailyRange[1] ?? '';
+  }, [blind, replay, latestBarDateByPane, activePane.id, meta]);
+
+  const isIntradaySentimentPrev = useMemo(() => {
+    if (blind) return blind.mode === 'minute';
+    if (replay && replay.phase === 'active') return isIntradayPeriod(replay.period);
+    return false;
+  }, [blind, replay]);
+
+  // Resolve previous trading day strictly < cursorDate whenever needed
+  useEffect(() => {
+    if (!isIntradaySentimentPrev || !cursorDate || prevTradingDayCache[cursorDate]) return;
+    let alive = true;
+    backend
+      .getTradingDays(shiftCalendarDays(cursorDate, -25), cursorDate)
+      .then((days) => {
+        if (!alive) return;
+        const before = days.filter((d) => d < cursorDate);
+        const prev = before.length > 0 ? before[before.length - 1] : shiftCalendarDays(cursorDate, -1);
+        setPrevTradingDayCache((c) => ({ ...c, [cursorDate]: prev }));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [isIntradaySentimentPrev, cursorDate, prevTradingDayCache]);
+
+  const sentimentDate = isIntradaySentimentPrev
+    ? prevTradingDayCache[cursorDate] ?? shiftCalendarDays(cursorDate || '2025-01-02', -1)
+    : cursorDate;
+
+  const isBlindHidden = Boolean(blind && !blind.revealed);
+
+  // ========== Watchlist actions ==========
+  const watchlistCodes = useMemo(() => new Set(watchlist.map((w) => w.code)), [watchlist]);
+
+  const handleToggleWatchlistCode = useCallback(
+    async (code: string, name?: string) => {
+      const exists = watchlist.some((w) => w.code === code);
+      const nextCodes = exists
+        ? watchlist.filter((w) => w.code !== code).map((w) => w.code)
+        : [code, ...watchlist.map((w) => w.code)];
+      try {
+        const updated = await backend.watchlistSet(nextCodes);
+        setWatchlist(updated);
+        pushToast(exists ? `已移出自选：${name ?? code}` : `已加入自选：${name ?? code}`, 'success');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '更新自选失败', 'error');
+      }
+    },
+    [watchlist, pushToast]
+  );
+
+  const handleSwitchSymbol = useCallback(
+    (code: string, name?: string) => {
+      if (isBlindHidden) return;
+      if (replay) setReplay(null);
+      if (blind) setBlind(null);
+      updateActivePane({ code, name: name ?? code });
+      setView('chart');
+    },
+    [isBlindHidden, replay, blind, updateActivePane]
+  );
+
+  // ========== Drawing Controls ==========
+  const handleToggleLockDrawings = () => {
+    const next = !drawingsLocked;
+    setDrawingsLocked(next);
+    paneHandlesRef.current.get(activePane.id)?.setDrawingsLock(next);
+    pushToast(next ? '已锁定全部画线' : '已解锁全部画线');
+  };
+
+  const handleToggleHideDrawings = () => {
+    const next = !drawingsHidden;
+    setDrawingsHidden(next);
+    paneHandlesRef.current.get(activePane.id)?.setDrawingsVisible(!next);
+    pushToast(next ? '已隐藏画线' : '已显示画线');
+  };
+
+  const handleClearDrawings = () => {
+    paneHandlesRef.current.get(activePane.id)?.clearDrawings();
+    pushToast(`已清除 ${activePane.name} 的全部画线`);
+  };
+
+  const handleScreenshot = () => {
+    const url = paneHandlesRef.current.get(activePane.id)?.getScreenshotUrl();
+    if (!url) {
+      pushToast('截图生成失败', 'error');
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fupan_${isBlindHidden ? 'blind' : activePane.code}_${activePane.period}_${Date.now()}.png`;
+    a.click();
+    pushToast('图表截图已导出 PNG', 'success');
+  };
+
+  // ========== BAR REPLAY ENGINE ==========
+  const buildReplayTimeline = useCallback(
+    async (
+      period: ChartPeriod,
+      startDate: string,
+      startTime?: string
+    ): Promise<ReplaySession['timeline']> => {
+      const maxDate = meta?.dailyRange[1] ?? shiftCalendarDays(startDate, 365);
+      if (period === 'time') {
+        const times = getAShareMinuteTimes();
+        const startSlot = startTime && times.includes(startTime) ? startTime : '09:30';
+        const sIdx = Math.max(0, times.indexOf(startSlot));
+        return times.slice(sIdx).map((t) => ({
+          ms: shanghaiToMs(startDate, t),
+          end: `${startDate} ${t}`,
+          date: startDate,
+          time: t,
+          open: 0,
+          close: 0,
+        }));
+      }
+
+      const days = await backend.getTradingDays(startDate, maxDate);
+      if (days.length === 0) return [];
+
+      if (period === '1d') {
+        return days.map((d) => ({
+          ms: shanghaiToMs(d, '15:00'),
+          end: d,
+          date: d,
+          open: 0,
+          close: 0,
+        }));
+      }
+      if (period === '1w' || period === '1M') {
+        const hd = buildHigherPeriodDays(days, period);
+        return hd.map((d) => ({
+          ms: shanghaiToMs(d, '15:00'),
+          end: d,
+          date: d,
+          open: 0,
+          close: 0,
+        }));
+      }
+
+      // Intraday 1m / 5m / 15m / 30m / 60m across up to 20 trading days forward
+      const slots = buildIntradaySlotsForPeriod(period);
+      const daySlice = days.slice(0, period === '1m' ? 5 : 25);
+      const tl: ReplaySession['timeline'] = [];
+      for (const d of daySlice) {
+        for (const t of slots) {
+          if (d === startDate && startTime && t < startTime) continue;
+          tl.push({
+            ms: shanghaiToMs(d, t),
+            end: `${d} ${t}`,
+            date: d,
+            time: t,
+            open: 0,
+            close: 0,
+          });
+        }
+      }
+      return tl;
+    },
+    [meta]
+  );
+
+  const startReplayAt = useCallback(
+    async (
+      code: string,
+      name: string,
+      period: ChartPeriod,
+      startDate: string,
+      startTime?: string,
+      preserveAccount?: ReplaySession['account']
+    ) => {
+      try {
+        const timeline = await buildReplayTimeline(period, startDate, startTime);
+        if (timeline.length === 0) {
+          pushToast('所选起始日期之后无可用交易日', 'warn');
+          return;
+        }
+        const first = timeline[0];
+        // Fetch current bar at cursorEnd (strictly <= first.end!) to get exact starting close price
+        const resp = await backend.getBars({
+          code,
+          period: chartPeriodToBackend(period),
+          end: first.end,
+          limit: 2,
+          adjust: activePane.adjust,
+        });
+        const curBar = resp.bars[resp.bars.length - 1];
+        const lastClose = curBar?.close ?? 0;
+
+        setBlind(null);
+        setView('chart');
+        setLayoutMode('1');
+        updateActivePane({ code, name, period });
+
+        setReplay({
+          phase: 'active',
+          code,
+          name: resp.name || name,
+          period,
+          cursorEnd: first.end,
+          cursorDate: first.date,
+          cursorTime: first.time,
+          cursorMs: curBar?.t ?? first.ms,
+          lastClose,
+          playing: false,
+          speed: 2,
+          timeline,
+          timelineIdx: 0,
+          account: preserveAccount ?? createInitialAccount(),
+        });
+        bumpPaneReload(activePane.id);
+        pushToast(
+          `已开启回放：${resp.name || name} @ ${first.time ? `${first.date} ${first.time}` : first.date}`,
+          'success'
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '启动回放失败', 'error');
+      }
+    },
+    [activePane.adjust, activePane.id, buildReplayTimeline, bumpPaneReload, pushToast, updateActivePane]
+  );
+
+  const handleToggleReplay = () => {
+    if (replay) {
+      setReplay(null);
+      bumpPaneReload(activePane.id);
+      return;
+    }
+    setLayoutMode('1');
+    setReplay({
+      phase: 'picking',
+      code: activePane.code,
+      name: activePane.name,
+      period: activePane.period,
+      cursorEnd: '',
+      cursorDate: cursorDate,
+      cursorMs: 0,
+      lastClose: 0,
+      playing: false,
+      speed: 2,
+      timeline: [],
+      timelineIdx: 0,
+      account: createInitialAccount(),
+    });
+  };
+
+  const handlePickReplayBar = (bar: Bar) => {
+    if (!replay || replay.phase !== 'picking') return;
+    const d = msToShanghaiDate(bar.t);
+    const t = isIntradayPeriod(activePane.period) ? msToShanghaiTime(bar.t) : undefined;
+    void startReplayAt(activePane.code, activePane.name, activePane.period, d, t);
+  };
+
+  const stepReplayForward = useCallback(async () => {
+    if (steppingRef.current) return;
+    if (!replay || replay.phase !== 'active') return;
+    const nextIdx = replay.timelineIdx + 1;
+    if (nextIdx >= replay.timeline.length) {
+      setReplay((r) => (r ? { ...r, playing: false } : null));
+      pushToast('已回放至最新一根 K 线');
+      return;
+    }
+
+    steppingRef.current = true;
+    try {
+      const nextSlot = replay.timeline[nextIdx];
+      // Strictly fetch with end = nextSlot.end (never leaks future!)
+      const resp = await backend.getBars({
+        code: replay.code,
+        period: chartPeriodToBackend(replay.period),
+        end: nextSlot.end,
+        limit: 2,
+        adjust: activePane.adjust,
+      });
+      const newBar = resp.bars[resp.bars.length - 1];
+      if (!newBar) {
+        setReplay((r) => (r ? { ...r, timelineIdx: nextIdx } : null));
+        return;
+      }
+
+      // Push bar smoothly into KLineChart without losing zoom/scroll
+      paneHandlesRef.current.get(activePane.id)?.pushStreamBar(newBar);
+
+      setReplay((prev) => {
+        if (!prev || prev.phase !== 'active') return prev;
+        let nextAccount = prev.account;
+        if (prev.account.pendingOrder) {
+          const fill = fillPendingOrderAtOpen(
+            prev.account,
+            prev.account.pendingOrder,
+            newBar.open,
+            nextSlot.date,
+            nextSlot.time,
+            newBar.t
+          );
+          nextAccount = fill.account;
+          if (fill.message) {
+            pushToast(fill.message, fill.filled ? 'success' : 'warn');
+          }
+        }
+        const reachedEnd = nextIdx >= prev.timeline.length - 1;
+        return {
+          ...prev,
+          timelineIdx: nextIdx,
+          cursorEnd: nextSlot.end,
+          cursorDate: nextSlot.date,
+          cursorTime: nextSlot.time,
+          cursorMs: newBar.t,
+          lastClose: newBar.close,
+          playing: reachedEnd ? false : prev.playing,
+          account: nextAccount,
+        };
+      });
+    } catch (err) {
+      setReplay((r) => (r ? { ...r, playing: false } : null));
+      pushToast(err instanceof Error ? err.message : '回放推进失败', 'error');
+    } finally {
+      steppingRef.current = false;
+    }
+  }, [replay, activePane.adjust, activePane.id, pushToast]);
+
+  const handleReplayTrade = useCallback(
+    async (action: 'buy' | 'sell', shares: number, note: string, confidence: number) => {
+      if (!replay || replay.phase !== 'active') return;
+      const summary = getAccountSummary(replay.account, replay.lastClose, replay.cursorDate);
+      if (action === 'sell' && summary.sellableShares === 0) {
+        pushToast('A 股 T+1 限制：当日买入次日才可卖出', 'warn');
+        return;
+      }
+
+      // Queue pending order to execute at NEXT bar's open price
+      setReplay((prev) =>
+        prev
+          ? {
+              ...prev,
+              account: {
+                ...prev.account,
+                pendingOrder: {
+                  action,
+                  shares,
+                  placedDate: prev.cursorDate,
+                  placedTime: prev.cursorTime,
+                  note,
+                  confidence,
+                },
+              },
+            }
+          : null
+      );
+
+      // SPEC: Every buy/sell in Bar Replay writes a journal_add entry (mode='free')
+      try {
+        await backend.journalAdd({
+          mode: 'free',
+          code: replay.code,
+          date: replay.cursorDate,
+          stepDate: replay.cursorDate,
+          stepTime: replay.cursorTime,
+          action,
+          confidence,
+          note: note || `回放模拟${action === 'buy' ? '买入' : '卖出'} ${shares} 股`,
+        });
+        void refreshJournal();
+        pushToast(
+          `已挂单${action === 'buy' ? '买入' : '卖出'} ${shares} 股（将在下一根开盘成交）并写入日志`,
+          'info'
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '写入交易日志失败', 'error');
+      }
+    },
+    [replay, pushToast, refreshJournal]
+  );
+
+  // Playback interval for Bar Replay
+  useEffect(() => {
+    if (!replay || replay.phase !== 'active' || !replay.playing) return;
+    const ms = Math.max(90, Math.round(1000 / replay.speed));
+    const timer = window.setInterval(() => {
+      void stepReplayForward();
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [replay?.phase, replay?.playing, replay?.speed, stepReplayForward]);
+
+  // ========== BLIND TEST ENGINE ==========
+  const startBlindTest = useCallback(
+    async (opts: {
+      mode: QuizMode;
+      pool: QuizPool;
+      start?: string;
+      end?: string;
+      maxSteps: number;
+    }) => {
+      setBlindLaunchLoading(true);
+      setLastBlindOpts(opts);
+      try {
+        const quiz = await backend.randomQuiz({
+          mode: opts.mode,
+          pool: opts.pool,
+          start: opts.start,
+          end: opts.end,
+        });
+
+        let timeline: BlindSession['timeline'] = [];
+        let period: ChartPeriod = '1d';
+        let startIdx = 0;
+
+        if (opts.mode === 'daily') {
+          const maxD = meta?.dailyRange[1] ?? shiftCalendarDays(quiz.date, 90);
+          const daysAfter = await backend.getTradingDays(quiz.date, maxD);
+          const seq = daysAfter.slice(0, opts.maxSteps + 1);
+          if (seq.length < 2) {
+            throw new Error('该题起点之后交易日不足，请重新出题');
+          }
+          timeline = seq.map((d) => ({
+            ms: shanghaiToMs(d, '15:00'),
+            end: d,
+            date: d,
+            open: 0,
+            close: 0,
+          }));
+          period = '1d';
+          startIdx = 0;
+        } else {
+          // Minute blind test: 241 intraday bars, start at 09:35 (index 5) so opening curve is visible
+          const times = getAShareMinuteTimes();
+          timeline = times.map((t) => ({
+            ms: shanghaiToMs(quiz.date, t),
+            end: `${quiz.date} ${t}`,
+            date: quiz.date,
+            time: t,
+            open: 0,
+            close: 0,
+          }));
+          period = 'time';
+          startIdx = Math.min(5, timeline.length - 1);
+        }
+
+        const first = timeline[startIdx];
+        const resp = await backend.getBars({
+          code: quiz.code,
+          period: chartPeriodToBackend(period),
+          end: first.end,
+          limit: 2,
+          adjust: 'qfq',
+        });
+        const curBar = resp.bars[resp.bars.length - 1];
+
+        setReplay(null);
+        setBlindLaunchOpen(false);
+        setBlindRevealOpen(false);
+        setView('chart');
+        setLayoutMode('1');
+        updateActivePane({
+          code: quiz.code,
+          name: resp.name || quiz.code,
+          period,
+          adjust: 'qfq',
+        });
+
+        setBlind({
+          quizId: quiz.quizId,
+          mode: opts.mode,
+          pool: opts.pool,
+          code: quiz.code,
+          name: resp.name || quiz.code,
+          anchorDate: quiz.date,
+          period,
+          cursorDate: first.date,
+          cursorTime: first.time,
+          cursorEnd: first.end,
+          cursorMs: curBar?.t ?? first.ms,
+          lastClose: curBar?.close ?? 0,
+          stepIdx: startIdx,
+          maxSteps: timeline.length - 1,
+          playing: false,
+          speed: opts.mode === 'minute' ? 5 : 1,
+          revealed: false,
+          timeline,
+          records: [],
+          account: createInitialAccount(),
+          showDailyContext: opts.mode === 'minute',
+        });
+
+        setRightTab('sentiment');
+        bumpPaneReload(activePane.id);
+        pushToast(
+          opts.mode === 'daily'
+            ? '日线盲测已开始（名称与日期已隐藏，按 B/H/S/F 或 Shift+→ 推进）'
+            : '分时盲测已开始（右侧仅展示昨日市场情绪）',
+          'success'
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '盲测出题失败', 'error');
+      } finally {
+        setBlindLaunchLoading(false);
+      }
+    },
+    [meta, updateActivePane, bumpPaneReload, activePane.id, pushToast]
+  );
+
+  const revealBlind = useCallback(async () => {
+    if (!blind) return;
+    setBlind((b) => (b ? { ...b, playing: false, revealed: true } : null));
+    // Re-evaluate any minute journal outcomes on reveal
+    const updatedRecords = await Promise.all(
+      blind.records.map(async (r) => {
+        if (!r.journalId || r.correct !== null) return r;
+        try {
+          const out = await backend.journalOutcome(r.journalId);
+          return {
+            ...r,
+            nextOpenRet: out.nextOpenRet,
+            nextCloseRet: out.nextCloseRet,
+            correct: out.correct,
+          };
+        } catch {
+          return r;
+        }
+      })
+    );
+    setBlind((b) => (b ? { ...b, playing: false, revealed: true, records: updatedRecords } : null));
+    setBlindRevealOpen(true);
+    void refreshJournal();
+  }, [blind, refreshJournal]);
+
+  const stepBlindForward = useCallback(async () => {
+    if (steppingRef.current || !blind || blind.revealed) return;
+    const nextIdx = blind.stepIdx + 1;
+    if (nextIdx >= blind.timeline.length) {
+      await revealBlind();
+      return;
+    }
+
+    steppingRef.current = true;
+    try {
+      const nextSlot = blind.timeline[nextIdx];
+      const resp = await backend.getBars({
+        code: blind.code,
+        period: chartPeriodToBackend(blind.period),
+        end: nextSlot.end,
+        limit: 2,
+        adjust: 'qfq',
+      });
+      const newBar = resp.bars[resp.bars.length - 1];
+      if (newBar) {
+        paneHandlesRef.current.get(activePane.id)?.pushStreamBar(newBar);
+      }
+
+      let finishedNow = false;
+      setBlind((prev) => {
+        if (!prev) return prev;
+        let nextAccount = prev.account;
+        if (prev.account.pendingOrder && newBar) {
+          const fill = fillPendingOrderAtOpen(
+            prev.account,
+            prev.account.pendingOrder,
+            newBar.open,
+            nextSlot.date,
+            nextSlot.time,
+            newBar.t
+          );
+          nextAccount = fill.account;
+        }
+        const atEnd = nextIdx >= prev.timeline.length - 1;
+        if (atEnd) finishedNow = true;
+        return {
+          ...prev,
+          stepIdx: nextIdx,
+          cursorEnd: nextSlot.end,
+          cursorDate: nextSlot.date,
+          cursorTime: nextSlot.time,
+          cursorMs: newBar?.t ?? nextSlot.ms,
+          lastClose: newBar?.close ?? prev.lastClose,
+          playing: atEnd ? false : prev.playing,
+          account: nextAccount,
+        };
+      });
+
+      if (finishedNow) {
+        await revealBlind();
+      }
+    } catch (err) {
+      setBlind((b) => (b ? { ...b, playing: false } : null));
+      pushToast(err instanceof Error ? err.message : '盲测推进失败', 'error');
+    } finally {
+      steppingRef.current = false;
+    }
+  }, [blind, activePane.id, revealBlind, pushToast]);
+
+  const handleBlindJudge = useCallback(
+    async (action: JournalAction | 'skip', confidence: number, note: string) => {
+      if (!blind || blind.revealed || steppingRef.current) return;
+
+      if (action === 'skip') {
+        await stepBlindForward();
+        return;
+      }
+
+      let journalId: number | undefined;
+      try {
+        const res = await backend.journalAdd({
+          quizId: blind.quizId,
+          mode: blind.mode,
+          code: blind.code,
+          date: blind.anchorDate,
+          stepDate: blind.cursorDate,
+          stepTime: blind.cursorTime,
+          action,
+          confidence,
+          note,
+        });
+        journalId = res.id;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '提交盲测判断失败', 'error');
+        return;
+      }
+
+      // Queue simulated position order for buy / sell
+      if (action === 'buy' || action === 'sell') {
+        setBlind((prev) => {
+          if (!prev) return prev;
+          const summary = getAccountSummary(prev.account, prev.lastClose, prev.cursorDate);
+          const canSell = action === 'sell' && summary.sellableShares > 0;
+          if (action === 'sell' && !canSell) return prev;
+          return {
+            ...prev,
+            account: {
+              ...prev.account,
+              pendingOrder: {
+                action,
+                shares: action === 'buy' ? 100 : summary.sellableShares,
+                placedDate: prev.cursorDate,
+                placedTime: prev.cursorTime,
+                note,
+                confidence,
+              },
+            },
+          };
+        });
+      }
+
+      if (blind.mode === 'daily') {
+        // Daily blind: advance 1 trading day & evaluate outcome immediately
+        await stepBlindForward();
+        const out = journalId ? await backend.journalOutcome(journalId).catch(() => null) : null;
+        setBlind((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            records: [
+              ...prev.records,
+              {
+                step: prev.records.length + 1,
+                date: blind.cursorDate,
+                action,
+                confidence,
+                note,
+                nextOpenRet: out?.nextOpenRet ?? null,
+                nextCloseRet: out?.nextCloseRet ?? null,
+                correct: out?.correct ?? null,
+                journalId,
+              },
+            ],
+          };
+        });
+        void refreshJournal();
+      } else {
+        // Minute blind: record intraday decision (outcome evaluated on reveal so next-day isn't leaked intraday!)
+        setBlind((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            playing: false,
+            records: [
+              ...prev.records,
+              {
+                step: prev.records.length + 1,
+                date: prev.cursorDate,
+                time: prev.cursorTime,
+                action,
+                confidence,
+                note,
+                nextOpenRet: null,
+                nextCloseRet: null,
+                correct: null,
+                journalId,
+              },
+            ],
+          };
+        });
+        pushToast(
+          `已在 ${blind.cursorTime} 记录「${action === 'buy' ? '买入（下分钟开盘）' : '观望'}」，可继续回放或点击揭晓`,
+          'success'
+        );
+        void refreshJournal();
+      }
+    },
+    [blind, stepBlindForward, pushToast, refreshJournal]
+  );
+
+  // Playback interval for Blind Test
+  useEffect(() => {
+    if (!blind || blind.revealed || !blind.playing) return;
+    const ms = Math.max(90, Math.round(1000 / blind.speed));
+    const timer = window.setInterval(() => {
+      void stepBlindForward();
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [blind?.playing, blind?.revealed, blind?.speed, stepBlindForward]);
+
+  // ========== Open Intraday Replay from Sentiment / Ladder ==========
+  const handleOpenMinuteReplay = useCallback(
+    (code: string, name: string, date: string) => {
+      void startReplayAt(code, name, 'time', date, '09:30');
+    },
+    [startReplayAt]
+  );
+
+  // ========== Bottom Panel Vertical Resize ==========
+  const handleStartBottomResize = (e: MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = bottomHeight;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(120, Math.min(460, startH + (startY - ev.clientY)));
+      setBottomHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ========== Global Keyboard Shortcuts (TV-style type-to-search, Space, Shift+→, Esc, Blind B/H/S/F) ==========
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable;
+
+      // Ctrl/Cmd + K -> Symbol search
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (!isBlindHidden && view === 'chart') {
+          setSearchModal({ open: true, initialQuery: '', mode: 'switch' });
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (searchModal.open) {
+          setSearchModal((s) => ({ ...s, open: false }));
+          return;
+        }
+        if (indicatorModalOpen) {
+          setIndicatorModalOpen(false);
+          return;
+        }
+        if (settingsModalOpen) {
+          setSettingsModalOpen(false);
+          return;
+        }
+        if (blindLaunchOpen) {
+          setBlindLaunchOpen(false);
+          return;
+        }
+        if (blindRevealOpen) {
+          setBlindRevealOpen(false);
+          return;
+        }
+        if (selectedJournalEntry) {
+          setSelectedJournalEntry(null);
+          return;
+        }
+        if (drawingTool !== 'cursor') {
+          setDrawingTool('cursor');
+          return;
+        }
+        if (replay?.phase === 'picking') {
+          setReplay(null);
+          return;
+        }
+        return;
+      }
+
+      if (inInput) return;
+      const anyModal =
+        searchModal.open ||
+        indicatorModalOpen ||
+        settingsModalOpen ||
+        blindLaunchOpen ||
+        blindRevealOpen ||
+        Boolean(selectedJournalEntry);
+      if (anyModal) return;
+
+      // Replay / Blind playback shortcuts
+      if (e.code === 'Space') {
+        if (replay?.phase === 'active') {
+          e.preventDefault();
+          setReplay((r) => (r ? { ...r, playing: !r.playing } : null));
+          return;
+        }
+        if (blind && !blind.revealed) {
+          e.preventDefault();
+          setBlind((b) => (b ? { ...b, playing: !b.playing } : null));
+          return;
+        }
+      }
+
+      if (e.shiftKey && e.key === 'ArrowRight') {
+        if (replay?.phase === 'active') {
+          e.preventDefault();
+          setReplay((r) => (r ? { ...r, playing: false } : null));
+          void stepReplayForward();
+          return;
+        }
+        if (blind && !blind.revealed) {
+          e.preventDefault();
+          setBlind((b) => (b ? { ...b, playing: false } : null));
+          void stepBlindForward();
+          return;
+        }
+      }
+
+      // Blind test quick judgments: B / H / S / F and 1-5 confidence
+      if (blind && !blind.revealed && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k >= '1' && k <= '5') {
+          e.preventDefault();
+          setBlindConfidence(Number(k));
+          return;
+        }
+        if (k === 'b') {
+          e.preventDefault();
+          void handleBlindJudge('buy', blindConfidence, '');
+          return;
+        }
+        if (k === 'f') {
+          e.preventDefault();
+          void handleBlindJudge('flat', blindConfidence, '');
+          return;
+        }
+        if (blind.mode === 'daily' && k === 'h') {
+          e.preventDefault();
+          void handleBlindJudge('hold', blindConfidence, '');
+          return;
+        }
+        if (blind.mode === 'daily' && k === 's') {
+          e.preventDefault();
+          void handleBlindJudge('sell', blindConfidence, '');
+          return;
+        }
+      }
+
+      // TradingView-style: typing directly on chart opens symbol search!
+      if (
+        view === 'chart' &&
+        !isBlindHidden &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.length === 1 &&
+        /^[a-zA-Z0-9]$/.test(e.key)
+      ) {
+        e.preventDefault();
+        setSearchModal({ open: true, initialQuery: e.key, mode: 'switch' });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    view,
+    isBlindHidden,
+    searchModal.open,
+    indicatorModalOpen,
+    settingsModalOpen,
+    blindLaunchOpen,
+    blindRevealOpen,
+    selectedJournalEntry,
+    drawingTool,
+    replay,
+    blind,
+    stepReplayForward,
+    stepBlindForward,
+    handleBlindJudge,
+    blindConfidence,
+  ]);
+
+  // ========== Render Booting / First-Run Wizard ==========
+  if (booting) {
+    return (
+      <div class="wizard-screen">
+        <div class="text-muted">正在启动 复盘 Fupan...</div>
+      </div>
+    );
+  }
+
+  if (!settings.dataDir || forceWizard) {
+    return (
+      <FirstRunWizard
+        canCancel={Boolean(settings.dataDir)}
+        onCancel={() => setForceWizard(false)}
+        onCompleted={(nextSettings, nextMeta) => {
+          setSettings(nextSettings);
+          setMeta(nextMeta);
+          setForceWizard(false);
+          void loadWorkspaceData();
+          pushToast('数据目录配置成功', 'success');
+        }}
+      />
+    );
+  }
+
+  const activeEndParam =
+    blind
+      ? blind.cursorEnd
+      : replay?.phase === 'active'
+      ? replay.cursorEnd
+      : undefined;
+
+  const activeTradeMarks = blind
+    ? blind.account.trades
+    : replay?.phase === 'active'
+    ? replay.account.trades
+    : [];
+
+  // In minute blind test with daily context enabled, display 2 side-by-side panes (prev 60d daily | intraday分时)
+  const showMinuteBlindSplit = Boolean(blind && blind.mode === 'minute' && blind.showDailyContext);
+  const minuteDailyContextPane: ChartPaneConfig | null = showMinuteBlindSplit
+    ? {
+        ...activePane,
+        id: 'blind-daily-ctx',
+        period: '1d',
+        adjust: 'qfq',
+        candleType: 'candle_solid',
+      }
+    : null;
+
+  return (
+    <div class="app-shell">
+      <TopToolbar
+        view={view}
+        onChangeView={setView}
+        activePane={activePane}
+        isMockMode={backend.isMockMode()}
+        isBlindHidden={isBlindHidden}
+        isReplayActive={Boolean(replay)}
+        isBlindActive={Boolean(blind)}
+        layoutMode={layoutMode}
+        rightOpen={rightOpen}
+        bottomOpen={bottomOpen}
+        onOpenSearch={() => setSearchModal({ open: true, initialQuery: '', mode: 'switch' })}
+        onChangePeriod={(p) => {
+          if (replay?.phase === 'active') {
+            void startReplayAt(
+              replay.code,
+              replay.name,
+              p,
+              replay.cursorDate,
+              replay.cursorTime,
+              replay.account
+            );
+          } else {
+            updateActivePane({ period: p });
+          }
+        }}
+        onChangeAdjust={(a: AdjustMode) => updateActivePane({ adjust: a })}
+        onChangeCandleType={(t: CandleType) => updateActivePane({ candleType: t })}
+        onOpenIndicators={() => setIndicatorModalOpen(true)}
+        onToggleReplay={handleToggleReplay}
+        onOpenBlindTest={() => setBlindLaunchOpen(true)}
+        onChangeLayout={(m) => {
+          setLayoutMode(m);
+          if (m === '1') setActivePaneId(panes[0].id);
+        }}
+        onScreenshot={handleScreenshot}
+        onToggleRight={() => setRightOpen((o) => !o)}
+        onToggleBottom={() => setBottomOpen((o) => !o)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+      />
+
+      {/* ========== VIEW 1: CHART DESKTOP WORKSPACE ========== */}
+      {view === 'chart' && (
+        <div class="workspace-body">
+          <DrawingToolbar
+            activeTool={drawingTool}
+            magnet={magnet}
+            locked={drawingsLocked}
+            hidden={drawingsHidden}
+            onSelectTool={setDrawingTool}
+            onToggleMagnet={() => setMagnet((m) => !m)}
+            onToggleLock={handleToggleLockDrawings}
+            onToggleHide={handleToggleHideDrawings}
+            onClearAll={handleClearDrawings}
+          />
+
+          <div class="center-column">
+            <div
+              class={`charts-area ${
+                showMinuteBlindSplit ? 'layout-2' : `layout-${replay || blind ? '1' : layoutMode}`
+              }`}
+            >
+              {showMinuteBlindSplit && minuteDailyContextPane && (
+                <ChartPane
+                  key="blind-daily-ctx"
+                  config={minuteDailyContextPane}
+                  isActive={false}
+                  theme={settings.theme}
+                  upColor={settings.upColor}
+                  endParam={sentimentDate}
+                  reloadNonce={paneReloadNonce[activePane.id] ?? 0}
+                  drawingTool="cursor"
+                  magnet={false}
+                  drawingsLocked={true}
+                  drawingsHidden={true}
+                  onDrawingFinished={() => {}}
+                  blindMask={{
+                    enabled: isBlindHidden,
+                    anchorDate: sentimentDate,
+                    mode: 'daily',
+                  }}
+                  onActivate={() => {}}
+                />
+              )}
+
+              {visiblePanes.map((pane) => {
+                const isThisActive = pane.id === activePane.id;
+                return (
+                  <ChartPane
+                    key={pane.id}
+                    config={pane}
+                    isActive={isThisActive}
+                    theme={settings.theme}
+                    upColor={settings.upColor}
+                    endParam={isThisActive ? activeEndParam : undefined}
+                    reloadNonce={paneReloadNonce[pane.id] ?? 0}
+                    drawingTool={isThisActive ? drawingTool : 'cursor'}
+                    magnet={magnet}
+                    drawingsLocked={drawingsLocked}
+                    drawingsHidden={drawingsHidden}
+                    onDrawingFinished={() => setDrawingTool('cursor')}
+                    pickingReplayStart={Boolean(isThisActive && replay?.phase === 'picking')}
+                    onPickReplayBar={handlePickReplayBar}
+                    onCancelPicking={() => setReplay(null)}
+                    blindMask={
+                      isThisActive && blind
+                        ? {
+                            enabled: !blind.revealed,
+                            anchorDate: blind.anchorDate,
+                            mode: blind.mode,
+                          }
+                        : null
+                    }
+                    tradeMarks={isThisActive ? activeTradeMarks : []}
+                    onActivate={() => setActivePaneId(pane.id)}
+                    onDataLoaded={({ code, name, lastBar }) => {
+                      if (name && name !== pane.name) {
+                        setPanes((prev) =>
+                          prev.map((x) => (x.id === pane.id && x.code === code ? { ...x, name } : x))
+                        );
+                      }
+                      if (lastBar) {
+                        const d = msToShanghaiDate(lastBar.t);
+                        setLatestBarDateByPane((prev) =>
+                          prev[pane.id] === d ? prev : { ...prev, [pane.id]: d }
+                        );
+                      }
+                    }}
+                    registerHandle={registerPaneHandle}
+                  />
+                );
+              })}
+            </div>
+
+            {/* Bar Replay & Blind Test Control Bar */}
+            <ReplayBar
+              replay={replay}
+              blind={blind}
+              defaultDate={cursorDate ? shiftCalendarDays(cursorDate, -30) : '2025-06-02'}
+              onStartReplayAtDate={(d) =>
+                void startReplayAt(activePane.code, activePane.name, activePane.period, d)
+              }
+              onReplayTogglePlay={() =>
+                setReplay((r) => (r ? { ...r, playing: !r.playing } : null))
+              }
+              onReplayStep={() => {
+                setReplay((r) => (r ? { ...r, playing: false } : null));
+                void stepReplayForward();
+              }}
+              onReplaySpeed={(speed) => setReplay((r) => (r ? { ...r, speed } : null))}
+              onReplayChangePeriod={(p) => {
+                if (replay && replay.phase === 'active') {
+                  void startReplayAt(
+                    replay.code,
+                    replay.name,
+                    p,
+                    replay.cursorDate,
+                    replay.cursorTime,
+                    replay.account
+                  );
+                }
+              }}
+              onReplayJumpRealtime={() => {
+                setReplay(null);
+                bumpPaneReload(activePane.id);
+                pushToast('已跳回实时最新行情');
+              }}
+              onReplayExit={() => {
+                setReplay(null);
+                bumpPaneReload(activePane.id);
+              }}
+              onReplayTrade={(action, shares, note, conf) =>
+                void handleReplayTrade(action, shares, note, conf)
+              }
+              onReplayChangeLotSize={(lotSize) =>
+                setReplay((r) => (r ? { ...r, account: { ...r.account, lotSize } } : null))
+              }
+              blindConfidence={blindConfidence}
+              onChangeBlindConfidence={setBlindConfidence}
+              onBlindTogglePlay={() =>
+                setBlind((b) => (b ? { ...b, playing: !b.playing } : null))
+              }
+              onBlindStep={() => {
+                setBlind((b) => (b ? { ...b, playing: false } : null));
+                void stepBlindForward();
+              }}
+              onBlindSpeed={(speed) => setBlind((b) => (b ? { ...b, speed } : null))}
+              onBlindJudge={(action, conf, note) => void handleBlindJudge(action, conf, note)}
+              onBlindReveal={() => void revealBlind()}
+              onBlindRestart={() => void startBlindTest(lastBlindOpts)}
+              onBlindExit={() => {
+                setBlind(null);
+                setBlindRevealOpen(false);
+                bumpPaneReload(activePane.id);
+              }}
+              onBlindToggleDailyContext={() =>
+                setBlind((b) => (b ? { ...b, showDailyContext: !b.showDailyContext } : null))
+              }
+            />
+
+            {/* Bottom Journal & Stats Panel */}
+            {bottomOpen && (
+              <BottomPanel
+                height={bottomHeight}
+                activeTab={bottomTab}
+                onChangeTab={setBottomTab}
+                entries={journalEntries}
+                stats={journalStats}
+                loading={journalLoading}
+                onRefresh={() => void refreshJournal()}
+                onSelectEntry={setSelectedJournalEntry}
+                onDeleteEntry={async (id) => {
+                  try {
+                    await backend.journalDelete(id);
+                    await refreshJournal();
+                    pushToast(`已删除记录 #${id}`);
+                  } catch (err) {
+                    pushToast(err instanceof Error ? err.message : '删除失败', 'error');
+                  }
+                }}
+                onJumpSymbol={(code, name) => handleSwitchSymbol(code, name)}
+                onCollapse={() => setBottomOpen(false)}
+                onStartResize={handleStartBottomResize}
+              />
+            )}
+          </div>
+
+          {/* Right 4-Tab Panel */}
+          {rightOpen && (
+            <RightPanel
+              activeTab={rightTab}
+              onChangeTab={setRightTab}
+              activeCode={activePane.code}
+              activeName={activePane.name}
+              cursorDate={cursorDate}
+              sentimentDate={sentimentDate}
+              isIntradaySentimentPrev={isIntradaySentimentPrev}
+              isBlindHidden={isBlindHidden}
+              isReplayOrBlind={Boolean(replay || blind)}
+              watchlist={watchlist}
+              onSelectSymbol={handleSwitchSymbol}
+              onAddWatchlist={() =>
+                setSearchModal({ open: true, initialQuery: '', mode: 'watchlist' })
+              }
+              onToggleCurrentWatchlist={() =>
+                void handleToggleWatchlistCode(activePane.code, activePane.name)
+              }
+              onRemoveWatchlist={(code) => void handleToggleWatchlistCode(code)}
+              onOpenMinuteReplayFromLadder={handleOpenMinuteReplay}
+            />
+          )}
+        </div>
+      )}
+
+      {/* ========== VIEW 2: FULLSCREEN SENTIMENT CYCLE PAGE ========== */}
+      {view === 'sentiment' && (
+        <SentimentPage
+          meta={meta}
+          theme={settings.theme}
+          onOpenMinuteReplay={handleOpenMinuteReplay}
+          onOpenStockChart={(code, name) => handleSwitchSymbol(code, name)}
+        />
+      )}
+
+      {/* ========== VIEW 3: FULLSCREEN STATS & JOURNAL PAGE ========== */}
+      {view === 'stats' && (
+        <StatsPage
+          entries={journalEntries}
+          stats={journalStats}
+          loading={journalLoading}
+          onRefresh={() => void refreshJournal()}
+          onSelectEntry={setSelectedJournalEntry}
+          onDeleteEntry={async (id) => {
+            try {
+              await backend.journalDelete(id);
+              await refreshJournal();
+              pushToast(`已删除记录 #${id}`);
+            } catch (err) {
+              pushToast(err instanceof Error ? err.message : '删除失败', 'error');
+            }
+          }}
+          onOpenStockChart={(code, name) => handleSwitchSymbol(code, name)}
+        />
+      )}
+
+      {/* ========== MODALS ========== */}
+      <SymbolSearchModal
+        open={searchModal.open}
+        initialQuery={searchModal.initialQuery}
+        mode={searchModal.mode}
+        watchlistCodes={watchlistCodes}
+        onSelect={(item: SymbolItem) => {
+          if (searchModal.mode === 'watchlist') {
+            if (!watchlistCodes.has(item.code)) {
+              void handleToggleWatchlistCode(item.code, item.name);
+            }
+          } else {
+            handleSwitchSymbol(item.code, item.name);
+          }
+          setSearchModal((s) => ({ ...s, open: false }));
+        }}
+        onAddWatchlist={(item) => void handleToggleWatchlistCode(item.code, item.name)}
+        onClose={() => setSearchModal((s) => ({ ...s, open: false }))}
+      />
+
+      <IndicatorModal
+        open={indicatorModalOpen}
+        pane={activePane}
+        onUpdatePane={updateActivePane}
+        onClose={() => setIndicatorModalOpen(false)}
+      />
+
+      <BlindLaunchModal
+        open={blindLaunchOpen}
+        meta={meta}
+        loading={blindLaunchLoading}
+        onStart={(opts) => void startBlindTest(opts)}
+        onClose={() => setBlindLaunchOpen(false)}
+      />
+
+      <BlindRevealModal
+        open={blindRevealOpen}
+        blind={blind}
+        onRestart={() => void startBlindTest(lastBlindOpts)}
+        onExit={() => {
+          setBlind(null);
+          setBlindRevealOpen(false);
+          bumpPaneReload(activePane.id);
+        }}
+        onClose={() => setBlindRevealOpen(false)}
+      />
+
+      <SettingsModal
+        open={settingsModalOpen}
+        settings={settings}
+        meta={meta}
+        onUpdateSettings={(next) => {
+          const dirChanged = next.dataDir !== settings.dataDir;
+          setSettings(next);
+          if (dirChanged) {
+            void loadWorkspaceData();
+            bumpPaneReload(activePane.id);
+          }
+        }}
+        onOpenWizard={() => setForceWizard(true)}
+        onClose={() => setSettingsModalOpen(false)}
+      />
+
+      <JournalDetailModal
+        entry={selectedJournalEntry}
+        onClose={() => setSelectedJournalEntry(null)}
+        onDelete={async (id) => {
+          try {
+            await backend.journalDelete(id);
+            await refreshJournal();
+            pushToast(`已删除记录 #${id}`);
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : '删除失败', 'error');
+          }
+        }}
+      />
+
+      {/* Toasts */}
+      <div class="toast-stack">
+        {toasts.map((t) => (
+          <div key={t.id} class={`toast-item ${t.type}`}>
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

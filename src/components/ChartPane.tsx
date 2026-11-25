@@ -1,0 +1,926 @@
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import {
+  dispose,
+  init,
+  type Chart,
+  type Crosshair,
+  type KLineData,
+  type Overlay,
+  type Period,
+} from 'klinecharts';
+import { backend } from '../api/backend';
+import type {
+  Bar,
+  ChartPeriod,
+  QuizMode,
+  SavedDrawing,
+  ThemeMode,
+  UpColorMode,
+} from '../api/types';
+import type { ChartPaneConfig, DrawingToolId, SimTradeMark } from '../state/types';
+import {
+  buildChartStyles,
+  ensureChartExtensionsRegistered,
+  type TimeSharingExtendData,
+} from '../utils/chartSetup';
+import {
+  ADJUST_LABELS,
+  chartPeriodToBackend,
+  computePrevEndParam,
+  formatAmount,
+  formatPct,
+  formatPrice,
+  formatVolumeShares,
+  isIntradayPeriod,
+  msToShanghaiDate,
+  msToShanghaiDateTime,
+  msToShanghaiTime,
+  parseEndParamToMs,
+  pctColorClass,
+} from '../utils/format';
+
+export interface ChartPaneHandle {
+  getScreenshotUrl: () => string | null;
+  clearDrawings: () => void;
+  setDrawingsLock: (locked: boolean) => void;
+  setDrawingsVisible: (visible: boolean) => void;
+  pushStreamBar: (bar: Bar) => void;
+}
+
+interface ChartPaneProps {
+  config: ChartPaneConfig;
+  isActive: boolean;
+  theme: ThemeMode;
+  upColor: UpColorMode;
+  /** Strictly cap data at endParam (YYYY-MM-DD or YYYY-MM-DD HH:MM) when replaying or blind testing */
+  endParam?: string;
+  /** Increment to force reload from backend (e.g. start/exit replay, period change in replay) */
+  reloadNonce?: number;
+  /** Drawing tool state (applied when this pane is active) */
+  drawingTool: DrawingToolId;
+  magnet: boolean;
+  drawingsLocked: boolean;
+  drawingsHidden: boolean;
+  onDrawingFinished: () => void;
+  /** Bar Replay picking mode */
+  pickingReplayStart?: boolean;
+  onPickReplayBar?: (bar: Bar) => void;
+  onCancelPicking?: () => void;
+  /** Blind test masking */
+  blindMask?: {
+    enabled: boolean;
+    anchorDate: string;
+    mode: QuizMode;
+  } | null;
+  /** Simulated trade markers plotted on chart during replay/blind */
+  tradeMarks?: SimTradeMark[];
+  /** Notify parent on activation, latest bar loaded, or symbol name resolved */
+  onActivate: () => void;
+  onDataLoaded?: (info: {
+    code: string;
+    name: string;
+    lastBar: Bar | null;
+    allBars: Bar[];
+  }) => void;
+  onHoverBar?: (bar: Bar | null) => void;
+  registerHandle?: (paneId: string, handle: ChartPaneHandle | null) => void;
+}
+
+function toKLinePeriod(period: ChartPeriod): Period {
+  switch (period) {
+    case 'time':
+    case '1m':
+      return { type: 'minute', span: 1 };
+    case '5m':
+      return { type: 'minute', span: 5 };
+    case '15m':
+      return { type: 'minute', span: 15 };
+    case '30m':
+      return { type: 'minute', span: 30 };
+    case '60m':
+      return { type: 'minute', span: 60 };
+    case '1d':
+      return { type: 'day', span: 1 };
+    case '1w':
+      return { type: 'week', span: 1 };
+    case '1M':
+      return { type: 'month', span: 1 };
+  }
+}
+
+function barToKLine(b: Bar): KLineData {
+  return {
+    timestamp: b.t,
+    open: b.open,
+    high: b.high,
+    low: b.low,
+    close: b.close,
+    volume: b.volume,
+    turnover: b.amount, // KLineChart v10 uses turnover for monetary volume
+    amount: b.amount,
+    turnRate: b.turnover,
+    preClose: b.preClose,
+    limitUp: b.limitUp,
+    limitDown: b.limitDown,
+    isLimitUp: b.isLimitUp,
+    board: b.board,
+  };
+}
+
+function klineToBar(k: KLineData): Bar {
+  return {
+    t: k.timestamp,
+    open: k.open,
+    high: k.high,
+    low: k.low,
+    close: k.close,
+    volume: Number(k.volume ?? 0),
+    amount: Number(k.amount ?? k.turnover ?? 0),
+    turnover: typeof k.turnRate === 'number' ? k.turnRate : undefined,
+    preClose: typeof k.preClose === 'number' ? k.preClose : undefined,
+    limitUp: typeof k.limitUp === 'number' ? k.limitUp : undefined,
+    limitDown: typeof k.limitDown === 'number' ? k.limitDown : undefined,
+    isLimitUp: Boolean(k.isLimitUp),
+    board: typeof k.board === 'number' ? k.board : undefined,
+  };
+}
+
+const USER_DRAWING_GROUP = 'user_drawings';
+
+export function ChartPane({
+  config,
+  isActive,
+  theme,
+  upColor,
+  endParam,
+  reloadNonce = 0,
+  drawingTool,
+  magnet,
+  drawingsLocked,
+  drawingsHidden,
+  onDrawingFinished,
+  pickingReplayStart = false,
+  onPickReplayBar,
+  onCancelPicking,
+  blindMask = null,
+  tradeMarks = [],
+  onActivate,
+  onDataLoaded,
+  onHoverBar,
+  registerHandle,
+}: ChartPaneProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<Chart | null>(null);
+  const streamCbRef = useRef<((data: KLineData) => void) | null>(null);
+  const loadSeqRef = useRef(0);
+  const restoringDrawingsRef = useRef(false);
+  const subPaneIdsRef = useRef<Map<string, string>>(new Map());
+  const timeSharingExtRef = useRef<TimeSharingExtendData | null>(null);
+
+  // Latest props inside refs for KLineChart closures
+  const configRef = useRef(config);
+  configRef.current = config;
+  const endParamRef = useRef(endParam);
+  endParamRef.current = endParam;
+  const blindMaskRef = useRef(blindMask);
+  blindMaskRef.current = blindMask;
+  const pickingRef = useRef(pickingReplayStart);
+  pickingRef.current = pickingReplayStart;
+  const onPickRef = useRef(onPickReplayBar);
+  onPickRef.current = onPickReplayBar;
+  const onDataLoadedRef = useRef(onDataLoaded);
+  onDataLoadedRef.current = onDataLoaded;
+  const onHoverBarRef = useRef(onHoverBar);
+  onHoverBarRef.current = onHoverBar;
+  const onDrawEndPropRef = useRef(onDrawingFinished);
+  onDrawEndPropRef.current = onDrawingFinished;
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [hudBar, setHudBar] = useState<Bar | null>(null);
+  const [prevCloseForHud, setPrevCloseForHud] = useState<number | null>(null);
+  const [resolvedName, setResolvedName] = useState(config.name);
+  const [textDraftOpen, setTextDraftOpen] = useState(false);
+  const [textDraftValue, setTextDraftValue] = useState('');
+
+  // Persist user overlays to backend (KLineChart v10 marks completed overlays with currentStep === -1)
+  const persistDrawings = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart || blindMaskRef.current?.enabled || restoringDrawingsRef.current) return;
+    const overlays = chart.getOverlays({ groupId: USER_DRAWING_GROUP });
+    const serialized: SavedDrawing[] = overlays
+      .filter((o) => o.points && o.points.length > 0 && o.currentStep === -1)
+      .map((o) => ({
+        name: o.name,
+        groupId: USER_DRAWING_GROUP,
+        paneId: o.paneId,
+        lock: o.lock,
+        visible: o.visible,
+        mode: o.mode,
+        points: o.points.map((p) => ({
+          timestamp: p.timestamp,
+          value: p.value,
+          dataIndex: p.dataIndex,
+        })),
+        extendData: o.extendData,
+      }));
+    void backend.drawingsSave(configRef.current.code, serialized).catch(() => {});
+  }, []);
+
+  const attachOverlayCallbacks = useCallback(
+    (
+      chart: Chart,
+      extra?: { onDone?: () => void }
+    ): Partial<Pick<Overlay, 'onDrawEnd' | 'onPressedMoveEnd' | 'onRemoved' | 'onRightClick'>> => ({
+      onDrawEnd: () => {
+        persistDrawings();
+        extra?.onDone?.();
+      },
+      onPressedMoveEnd: () => {
+        persistDrawings();
+      },
+      onRemoved: () => {
+        persistDrawings();
+      },
+      onRightClick: (ev) => {
+        ev.preventDefault?.();
+        chart.removeOverlay({ id: ev.overlay.id });
+        persistDrawings();
+      },
+    }),
+    [persistDrawings]
+  );
+
+  // Restore saved drawings for the active symbol
+  const restoreDrawings = useCallback(
+    async (code: string) => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      restoringDrawingsRef.current = true;
+      try {
+        chart.removeOverlay({ groupId: USER_DRAWING_GROUP });
+        if (blindMaskRef.current?.enabled) return;
+        const list = await backend.drawingsGet(code);
+        if (!Array.isArray(list) || list.length === 0) return;
+        if (configRef.current.code !== code) return;
+        const cbs = attachOverlayCallbacks(chart);
+        for (const item of list) {
+          chart.createOverlay({
+            name: item.name,
+            groupId: USER_DRAWING_GROUP,
+            paneId: item.paneId ?? 'candle_pane',
+            lock: item.lock ?? false,
+            visible: item.visible ?? true,
+            mode: item.mode ?? 'normal',
+            points: item.points,
+            extendData: item.extendData,
+            ...cbs,
+          });
+        }
+      } catch {
+        // ignore drawing restore failure
+      } finally {
+        restoringDrawingsRef.current = false;
+      }
+    },
+    [attachOverlayCallbacks]
+  );
+
+  // Initialize KLineChart v10 instance once
+  useEffect(() => {
+    ensureChartExtensionsRegistered();
+    const el = containerRef.current;
+    if (!el) return;
+
+    const chart = init(el, {
+      locale: 'zh-CN',
+      timezone: 'Asia/Shanghai',
+      styles: buildChartStyles({
+        theme,
+        upColorMode: upColor,
+        candleType: configRef.current.candleType,
+        isTimeSharing: configRef.current.period === 'time',
+      }),
+    });
+    if (!chart) return;
+    chartRef.current = chart;
+
+    chart.setOffsetRightDistance(48);
+
+    // Configure v10 DataLoader
+    chart.setDataLoader({
+      getBars: async (params) => {
+        const cfg = configRef.current;
+        const capEnd = endParamRef.current;
+        const backendPeriod = chartPeriodToBackend(cfg.period);
+        const mySeq = params.type === 'init' ? ++loadSeqRef.current : loadSeqRef.current;
+
+        if (params.type === 'init') {
+          setLoading(true);
+          setError(null);
+        }
+
+        try {
+          let reqEnd = capEnd;
+          let limit = cfg.period === 'time' ? 250 : 500;
+
+          if (params.type === 'forward') {
+            if (cfg.period === 'time' || params.timestamp === null) {
+              params.callback([], { forward: false, backward: false });
+              return;
+            }
+            reqEnd = computePrevEndParam(params.timestamp, backendPeriod);
+            limit = 300;
+          }
+
+          const resp = await backend.getBars({
+            code: cfg.code,
+            period: backendPeriod,
+            end: reqEnd,
+            limit,
+            adjust: cfg.adjust,
+          });
+
+          // Discard stale response if symbol/period changed
+          if (mySeq !== loadSeqRef.current) {
+            params.callback([], { forward: false, backward: false });
+            return;
+          }
+
+          let bars = resp.bars;
+          // Hard client-side guard against future leakage when capEnd is set
+          if (capEnd) {
+            const maxMs = parseEndParamToMs(capEnd);
+            bars = bars.filter((b) => b.t <= maxMs);
+          }
+
+          if (params.type === 'forward' && params.timestamp !== null) {
+            bars = bars.filter((b) => b.t < params.timestamp!);
+          }
+
+          // For 'time' (日内分时), keep only bars from the active trading day
+          let tsExt: TimeSharingExtendData | null = null;
+          if (cfg.period === 'time' && bars.length > 0) {
+            const activeDate = msToShanghaiDate(bars[bars.length - 1].t);
+            bars = bars.filter((b) => msToShanghaiDate(b.t) === activeDate);
+            try {
+              const di = await backend.getDayInfo(cfg.code, activeDate);
+              tsExt = {
+                preClose: di.preClose,
+                limitUp: di.limitUp,
+                limitDown: di.limitDown,
+              };
+            } catch {
+              const firstOpen = bars[0].open;
+              tsExt = {
+                preClose: firstOpen,
+                limitUp: Math.round(firstOpen * 110) / 100,
+                limitDown: Math.round(firstOpen * 90) / 100,
+              };
+            }
+          }
+          timeSharingExtRef.current = tsExt;
+
+          const klineBars = bars.map(barToKLine);
+          const canLoadMore =
+            cfg.period === 'time'
+              ? false
+              : resp.hasMore && (params.type === 'init' || klineBars.length > 0);
+
+          params.callback(klineBars, { forward: canLoadMore, backward: false });
+
+          if (params.type === 'init') {
+            setResolvedName(resp.name);
+            const last = bars.length > 0 ? bars[bars.length - 1] : null;
+            const prev = bars.length > 1 ? bars[bars.length - 2] : null;
+            setHudBar(last);
+            setPrevCloseForHud(
+              tsExt?.preClose ?? last?.preClose ?? prev?.close ?? null
+            );
+
+            // Update TIMESHARING_LINES extendData if present
+            if (cfg.period === 'time' && tsExt) {
+              chart.overrideIndicator({
+                name: 'TIMESHARING_LINES',
+                paneId: 'candle_pane',
+                extendData: tsExt,
+              });
+            }
+
+            onDataLoadedRef.current?.({
+              code: resp.code,
+              name: resp.name,
+              lastBar: last,
+              allBars: bars,
+            });
+            void restoreDrawings(cfg.code);
+          }
+        } catch (err) {
+          if (mySeq === loadSeqRef.current) {
+            setError(err instanceof Error ? err.message : '加载 K 线数据失败');
+          }
+          params.callback([], { forward: false, backward: false });
+        } finally {
+          if (params.type === 'init' && mySeq === loadSeqRef.current) {
+            setLoading(false);
+          }
+        }
+      },
+      subscribeBar: ({ callback }) => {
+        streamCbRef.current = callback;
+      },
+      unsubscribeBar: () => {
+        streamCbRef.current = null;
+      },
+    });
+
+    // Crosshair move -> live OHLCV HUD
+    chart.subscribeAction('onCrosshairChange', (raw) => {
+      const ch = raw as Crosshair | undefined;
+      if (ch && ch.kLineData) {
+        const b = klineToBar(ch.kLineData);
+        setHudBar(b);
+        const list = chart.getDataList();
+        const idx = ch.dataIndex ?? -1;
+        const prev = idx > 0 ? list[idx - 1] : null;
+        setPrevCloseForHud(
+          timeSharingExtRef.current?.preClose ?? b.preClose ?? prev?.close ?? null
+        );
+        onHoverBarRef.current?.(b);
+      } else {
+        const list = chart.getDataList();
+        const last = list.length > 0 ? klineToBar(list[list.length - 1]) : null;
+        const prev = list.length > 1 ? list[list.length - 2] : null;
+        setHudBar(last);
+        setPrevCloseForHud(
+          timeSharingExtRef.current?.preClose ?? last?.preClose ?? prev?.close ?? null
+        );
+        onHoverBarRef.current?.(null);
+      }
+    });
+
+    // Candle bar click -> pick Bar Replay start point
+    chart.subscribeAction('onCandleBarClick', (raw) => {
+      if (!pickingRef.current) return;
+      const payload = raw as { data?: KLineData } | undefined;
+      if (payload?.data) {
+        onPickRef.current?.(klineToBar(payload.data));
+      }
+    });
+
+    const ro = new ResizeObserver(() => {
+      chart.resize();
+    });
+    ro.observe(el);
+
+    return () => {
+      ro.disconnect();
+      streamCbRef.current = null;
+      dispose(el);
+      chartRef.current = null;
+    };
+  }, [restoreDrawings]);
+
+  // Register imperative handle for parent (screenshot, drawing controls, stream push)
+  useEffect(() => {
+    if (!registerHandle) return;
+    const handle: ChartPaneHandle = {
+      getScreenshotUrl: () => {
+        const chart = chartRef.current;
+        if (!chart) return null;
+        const bg = theme === 'dark' ? '#131722' : '#ffffff';
+        return chart.getConvertPictureUrl(true, 'png', bg);
+      },
+      clearDrawings: () => {
+        const chart = chartRef.current;
+        if (!chart) return;
+        chart.removeOverlay({ groupId: USER_DRAWING_GROUP });
+        void backend.drawingsSave(configRef.current.code, []).catch(() => {});
+      },
+      setDrawingsLock: (locked) => {
+        const chart = chartRef.current;
+        if (!chart) return;
+        chart.overrideOverlay({ groupId: USER_DRAWING_GROUP, lock: locked });
+        persistDrawings();
+      },
+      setDrawingsVisible: (visible) => {
+        const chart = chartRef.current;
+        if (!chart) return;
+        chart.overrideOverlay({ groupId: USER_DRAWING_GROUP, visible });
+        persistDrawings();
+      },
+      pushStreamBar: (bar) => {
+        const cb = streamCbRef.current;
+        const chart = chartRef.current;
+        if (cb) {
+          cb(barToKLine(bar));
+        }
+        setHudBar(bar);
+        if (chart) {
+          const list = chart.getDataList();
+          const prev = list.length > 1 ? list[list.length - 2] : null;
+          setPrevCloseForHud(
+            timeSharingExtRef.current?.preClose ?? bar.preClose ?? prev?.close ?? null
+          );
+        }
+      },
+    };
+    registerHandle(config.id, handle);
+    return () => registerHandle(config.id, null);
+  }, [config.id, theme, registerHandle, persistDrawings]);
+
+  // Update styles whenever theme, upColor, candleType, or period ('time' vs candle) changes
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.setStyles(
+      buildChartStyles({
+        theme,
+        upColorMode: upColor,
+        candleType: config.candleType,
+        isTimeSharing: config.period === 'time',
+      })
+    );
+  }, [theme, upColor, config.candleType, config.period]);
+
+  // Update date formatter (Shanghai time + Blind Test T-n masking)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const isTime = config.period === 'time';
+    const isIntraday = isIntradayPeriod(config.period);
+
+    chart.setFormatter({
+      formatDate: ({ timestamp, type }) => {
+        const mask = blindMaskRef.current;
+        if (mask?.enabled) {
+          if (mask.mode === 'minute') {
+            return msToShanghaiTime(timestamp);
+          }
+          const list = chart.getDataList();
+          const idx = list.findIndex((d) => d.timestamp === timestamp);
+          if (idx >= 0) {
+            const anchorMs = parseEndParamToMs(mask.anchorDate);
+            let anchorIdx = list.findIndex((d) => d.timestamp >= anchorMs - 24 * 3600 * 1000 && msToShanghaiDate(d.timestamp) === mask.anchorDate);
+            if (anchorIdx < 0) anchorIdx = list.length - 1;
+            const diff = idx - anchorIdx;
+            if (diff === 0) return 'T0';
+            return diff > 0 ? `T+${diff}` : `T${diff}`;
+          }
+          return 'T?';
+        }
+
+        if (isTime) return msToShanghaiTime(timestamp);
+        if (isIntraday) {
+          return type === 'xAxis'
+            ? `${msToShanghaiDate(timestamp).slice(5)} ${msToShanghaiTime(timestamp)}`
+            : msToShanghaiDateTime(timestamp);
+        }
+        return msToShanghaiDate(timestamp);
+      },
+    });
+  }, [config.period, blindMask]);
+
+  // Sync symbol, period, adjust, and explicit reload triggers
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    setResolvedName(config.name);
+    const curSym = chart.getSymbol();
+    const curPer = chart.getPeriod();
+    const nextPer = toKLinePeriod(config.period);
+    const symChanged = !curSym || curSym.ticker !== config.code;
+    const perChanged = !curPer || curPer.type !== nextPer.type || curPer.span !== nextPer.span;
+
+    if (symChanged) {
+      chart.setSymbol({
+        ticker: config.code,
+        pricePrecision: 2,
+        volumePrecision: 0,
+      });
+    }
+    if (perChanged) {
+      chart.setPeriod(nextPer);
+    }
+    if (!symChanged && !perChanged) {
+      chart.resetData();
+    }
+  }, [config.code, config.period, config.adjust, reloadNonce]);
+
+  // Sync Main & Sub Indicators + Custom Indicators (LIMIT_UP_MARK, TIMESHARING_LINES, REPLAY_TRADES)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const isTime = config.period === 'time';
+
+    // 1. Main pane indicators
+    const existingMain = chart.getIndicators({ paneId: 'candle_pane' });
+    const wantedMain = new Map<string, number[]>();
+    if (!isTime) {
+      for (const ind of config.mainIndicators) {
+        wantedMain.set(ind.name, ind.calcParams);
+      }
+      if (config.showLimitUpMark) {
+        wantedMain.set('LIMIT_UP_MARK', []);
+      }
+    } else {
+      wantedMain.set('TIMESHARING_LINES', []);
+    }
+    if (tradeMarks.length > 0) {
+      wantedMain.set('REPLAY_TRADES', []);
+    }
+
+    // Remove unwanted main indicators
+    for (const ex of existingMain) {
+      if (!wantedMain.has(ex.name)) {
+        chart.removeIndicator({ paneId: 'candle_pane', name: ex.name });
+      }
+    }
+    // Add or update wanted main indicators
+    for (const [name, calcParams] of wantedMain.entries()) {
+      const has = existingMain.some((e) => e.name === name);
+      const extendData =
+        name === 'TIMESHARING_LINES'
+          ? timeSharingExtRef.current
+          : name === 'REPLAY_TRADES'
+          ? tradeMarks
+          : undefined;
+      if (!has) {
+        chart.createIndicator(
+          {
+            name,
+            paneId: 'candle_pane',
+            calcParams: calcParams.length > 0 ? calcParams : undefined,
+            extendData,
+          },
+          true
+        );
+      } else {
+        chart.overrideIndicator({
+          name,
+          paneId: 'candle_pane',
+          calcParams: calcParams.length > 0 ? calcParams : undefined,
+          extendData,
+        });
+      }
+    }
+
+    // 2. Sub-pane indicators
+    const wantedSubs = isTime
+      ? [{ name: 'VOL', isMain: false, calcParams: [5, 10, 20] }]
+      : config.subIndicators;
+    const wantedSubNames = new Set(wantedSubs.map((s) => s.name));
+
+    for (const [name, paneId] of Array.from(subPaneIdsRef.current.entries())) {
+      if (!wantedSubNames.has(name)) {
+        chart.removeIndicator({ paneId, name });
+        subPaneIdsRef.current.delete(name);
+      }
+    }
+
+    for (const sub of wantedSubs) {
+      const existingPaneId = subPaneIdsRef.current.get(sub.name);
+      if (!existingPaneId) {
+        const newPaneId = `sub_${sub.name}_${config.id}`;
+        const created = chart.createIndicator(
+          {
+            name: sub.name,
+            paneId: newPaneId,
+            calcParams: sub.calcParams,
+          },
+          false
+        );
+        if (created) {
+          subPaneIdsRef.current.set(sub.name, newPaneId);
+          chart.setPaneOptions({ id: newPaneId, height: 96, minHeight: 58 });
+        }
+      } else {
+        chart.overrideIndicator({
+          name: sub.name,
+          paneId: existingPaneId,
+          calcParams: sub.calcParams,
+        });
+      }
+    }
+  }, [
+    config.id,
+    config.period,
+    config.mainIndicators,
+    config.subIndicators,
+    config.showLimitUpMark,
+    tradeMarks,
+  ]);
+
+  // Activate drawing tool on the active pane
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart || !isActive) return;
+    if (drawingTool === 'cursor') {
+      setTextDraftOpen(false);
+      // Cancel any unfinished in-progress drawing overlay
+      const inProgress = chart
+        .getOverlays({ groupId: USER_DRAWING_GROUP })
+        .filter((o) => o.currentStep !== -1);
+      for (const o of inProgress) {
+        chart.removeOverlay({ id: o.id });
+      }
+      return;
+    }
+    if (drawingTool === 'textAnnotation') {
+      setTextDraftValue('');
+      setTextDraftOpen(true);
+      return;
+    }
+    setTextDraftOpen(false);
+    const cbs = attachOverlayCallbacks(chart, {
+      onDone: () => onDrawEndPropRef.current(),
+    });
+    chart.createOverlay({
+      name: drawingTool,
+      groupId: USER_DRAWING_GROUP,
+      paneId: 'candle_pane',
+      mode: magnet ? 'weak_magnet' : 'normal',
+      lock: drawingsLocked,
+      visible: !drawingsHidden,
+      ...cbs,
+    });
+  }, [drawingTool, isActive, magnet, drawingsLocked, drawingsHidden, attachOverlayCallbacks]);
+
+  const placeTextAnnotation = () => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const text = textDraftValue.trim() || '关键位';
+    setTextDraftOpen(false);
+    const cbs = attachOverlayCallbacks(chart, {
+      onDone: () => onDrawEndPropRef.current(),
+    });
+    chart.createOverlay({
+      name: 'textAnnotation',
+      groupId: USER_DRAWING_GROUP,
+      paneId: 'candle_pane',
+      mode: magnet ? 'weak_magnet' : 'normal',
+      lock: drawingsLocked,
+      visible: !drawingsHidden,
+      extendData: text,
+      ...cbs,
+    });
+  };
+
+  // Fallback click handler for Replay Picking Mode (clicks in empty vertical space of a bar)
+  const handlePaneClick = (e: MouseEvent) => {
+    onActivate();
+    if (!pickingReplayStart || !chartRef.current || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const converted = chartRef.current.convertFromPixel([{ x, y }], { paneId: 'candle_pane' });
+    const pt = Array.isArray(converted) ? converted[0] : converted;
+    const list = chartRef.current.getDataList();
+    if (pt && typeof pt.dataIndex === 'number' && pt.dataIndex >= 0 && pt.dataIndex < list.length) {
+      onPickReplayBar?.(klineToBar(list[pt.dataIndex]));
+    }
+  };
+
+  // Compute HUD percentage change
+  const hudPct =
+    hudBar && prevCloseForHud && prevCloseForHud > 0
+      ? ((hudBar.close - prevCloseForHud) / prevCloseForHud) * 100
+      : hudBar && hudBar.open > 0
+      ? ((hudBar.close - hudBar.open) / hudBar.open) * 100
+      : null;
+
+  const isBlindHidden = Boolean(blindMask?.enabled);
+  const periodLabel =
+    config.period === 'time'
+      ? '分时'
+      : config.period === '1d'
+      ? '日线'
+      : config.period === '1w'
+      ? '周线'
+      : config.period === '1M'
+      ? '月线'
+      : config.period;
+
+  return (
+    <div
+      class={`chart-pane ${isActive ? 'active-pane' : ''} ${
+        pickingReplayStart ? 'picking-mode' : ''
+      }`}
+      onClick={handlePaneClick}
+    >
+      {/* Floating TradingView-style OHLCV HUD */}
+      <div class="chart-hud">
+        <span class="hud-symbol">
+          {isBlindHidden ? '盲测标的 · ******' : `${resolvedName} ${config.code}`}
+          <span class="hud-pill">{periodLabel}</span>
+          <span class="hud-pill">{ADJUST_LABELS[config.adjust]}</span>
+          {hudBar?.isLimitUp && (
+            <span class="badge badge-up">
+              {hudBar.board && hudBar.board >= 2 ? `${hudBar.board}连板` : '涨停'}
+            </span>
+          )}
+        </span>
+
+        {hudBar && (
+          <span class="hud-ohlc">
+            {!isBlindHidden && (
+              <span>
+                {isIntradayPeriod(config.period)
+                  ? msToShanghaiDateTime(hudBar.t)
+                  : msToShanghaiDate(hudBar.t)}
+              </span>
+            )}
+            <span>
+              开<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.open)}</b>
+            </span>
+            <span>
+              高<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.high)}</b>
+            </span>
+            <span>
+              低<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.low)}</b>
+            </span>
+            <span>
+              收<b class={pctColorClass(hudPct)}>{formatPrice(hudBar.close)}</b>
+            </span>
+            <span class={pctColorClass(hudPct)}>
+              <b>{formatPct(hudPct)}</b>
+            </span>
+            <span>
+              量<b>{formatVolumeShares(hudBar.volume)}</b>
+            </span>
+            <span>
+              额<b>{formatAmount(hudBar.amount)}</b>
+            </span>
+            {hudBar.turnover !== undefined && (
+              <span>
+                换<b>{hudBar.turnover.toFixed(2)}%</b>
+              </span>
+            )}
+          </span>
+        )}
+      </div>
+
+      {/* Text Annotation Quick Input */}
+      {textDraftOpen && (
+        <div
+          class="pane-picking-banner"
+          style={{ background: 'var(--bg-panel)', color: 'var(--text-bright)', border: '1px solid var(--accent)' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span>文字标注：</span>
+          <input
+            type="text"
+            class="input input-sm"
+            style={{ width: '160px' }}
+            placeholder="输入标注文字..."
+            value={textDraftValue}
+            autoFocus
+            onInput={(e) => setTextDraftValue((e.target as HTMLInputElement).value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') placeTextAnnotation();
+              if (e.key === 'Escape') {
+                setTextDraftOpen(false);
+                onDrawingFinished();
+              }
+            }}
+          />
+          <button type="button" class="btn btn-sm btn-primary" onClick={placeTextAnnotation}>
+            在图上放置
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => {
+              setTextDraftOpen(false);
+              onDrawingFinished();
+            }}
+          >
+            取消
+          </button>
+        </div>
+      )}
+
+      {/* Replay Start Point Picking Banner */}
+      {pickingReplayStart && (
+        <div class="pane-picking-banner" onClick={(e) => e.stopPropagation()}>
+          <span>✂ 点击图表任意 K 线作为回放起点（或在下方控制条直接输入日期）</span>
+          {onCancelPicking && (
+            <button
+              type="button"
+              class="btn btn-sm"
+              style={{ background: '#111827', color: '#fff', borderColor: '#111827' }}
+              onClick={onCancelPicking}
+            >
+              取消
+            </button>
+          )}
+        </div>
+      )}
+
+      {loading && <div class="pane-loading-badge">加载行情数据...</div>}
+      {error && <div class="pane-error-badge">{error}</div>}
+
+      <div ref={containerRef} class="chart-canvas-host" />
+    </div>
+  );
+}

@@ -1,14 +1,47 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+pub mod backend;
+#[cfg(feature = "desktop")]
+mod commands;
+pub mod engine;
+mod local;
+pub mod model;
+pub mod time;
 
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use commands::*;
+    use std::sync::{Arc, Mutex};
+    use tauri::Manager;
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let directory = app.path().app_data_dir()?;
+            let backend = backend::Backend::open(&directory).map_err(std::io::Error::other)?;
+            app.manage(AppState(Arc::new(Mutex::new(backend))));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            set_settings,
+            get_meta,
+            search_symbols,
+            get_bars,
+            get_day_info,
+            get_sentiment,
+            get_ladder,
+            get_trading_days,
+            random_quiz,
+            journal_add,
+            journal_list,
+            journal_outcome,
+            journal_stats,
+            journal_delete,
+            watchlist_get,
+            watchlist_set,
+            drawings_get,
+            drawings_save
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

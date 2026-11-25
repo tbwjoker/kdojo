@@ -1,0 +1,164 @@
+/* TradingView Desktop-inspired Design Tokens (Dark Default + Light Theme) */
+:root,
+[data-theme='dark'] {
+  --bg-canvas: #131722;
+  --bg-surface: #181c27;
+  --bg-panel: #1e222d;
+  --bg-elevated: #232836;
+  --bg-hover: #2a2e39;
+  --bg-active: rgba(41, 98, 255, 0.18);
+  --border: #2a2e39;
+  --border-strong: #363a45;
+
+  --text-bright: #f0f3fa;
+  --text-primary: #d1d4dc;
+  --text-secondary: #9598a1;
+  --text-muted: #6c7280;
+
+  --accent: #2962ff;
+  --accent-hover: #1e53e5;
+  --accent-soft: rgba(41, 98, 255, 0.16);
+
+  /* A-Share Red Up / Green Down */
+  --up: #ef5350;
+  --up-bright: #ff5252;
+  --up-soft: rgba(239, 83, 80, 0.16);
+  --down: #26a69a;
+  --down-bright: #22c55e;
+  --down-soft: rgba(38, 166, 154, 0.16);
+
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --purple: #a855f7;
+  --purple-soft: rgba(168, 85, 247, 0.16);
+  --hot: #ff6d00;
+
+  --shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.55);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
+}
+
+[data-theme='light'] {
+  --bg-canvas: #ffffff;
+  --bg-surface: #f8f9fd;
+  --bg-panel: #ffffff;
+  --bg-elevated: #f0f3fa;
+  --bg-hover: #eaeef7;
+  --bg-active: rgba(41, 98, 255, 0.12);
+  --border: #e0e3eb;
+  --border-strong: #c8cdd8;
+
+  --text-bright: #131722;
+  --text-primary: #1e222d;
+  --text-secondary: #5d6575;
+  --text-muted: #8a919e;
+
+  --accent: #2962ff;
+  --accent-hover: #1e53e5;
+  --accent-soft: rgba(41, 98, 255, 0.11);
+
+  --up: #d9383a;
+  --up-bright: #e11d48;
+  --up-soft: rgba(217, 56, 58, 0.12);
+  --down: #089981;
+  --down-bright: #059669;
+  --down-soft: rgba(8, 153, 129, 0.12);
+
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --purple: #7c3aed;
+  --purple-soft: rgba(124, 58, 237, 0.12);
+  --hot: #ea580c;
+
+  --shadow-lg: 0 14px 32px rgba(15, 23, 42, 0.18);
+  --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.12);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: var(--text-primary);
+  user-select: text;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+
+button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.num,
+td,
+.mono {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-up {
+  color: var(--up-bright) !important;
+}
+.text-down {
+  color: var(--down-bright) !important;
+}
+.text-flat {
+  color: var(--text-secondary) !important;
+}
+.text-warn {
+  color: var(--warn) !important;
+}
+.text-accent {
+  color: var(--accent) !important;
+}
+.text-purple {
+  color: var(--purple) !important;
+}
+.text-muted {
+  color: var(--text-muted);
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

@@ -1,0 +1,247 @@
+import type {
+  AdjustMode,
+  BarPeriod,
+  BoardType,
+  ChartPeriod,
+  JournalAction,
+  JournalMode,
+  QuizPool,
+} from '../api/types';
+
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/** Convert YYYY-MM-DD and optional HH:MM (Asia/Shanghai) into UTC ms timestamp */
+export function shanghaiToMs(dateStr: string, timeStr = '15:00'): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const [hh, mm] = timeStr.split(':').map(Number);
+  return Date.UTC(y, (m || 1) - 1, d || 1, hh || 0, mm || 0, 0, 0) - SHANGHAI_OFFSET_MS;
+}
+
+/** Convert UTC ms timestamp to Asia/Shanghai YYYY-MM-DD */
+export function msToShanghaiDate(ms: number): string {
+  const d = new Date(ms + SHANGHAI_OFFSET_MS);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** Convert UTC ms timestamp to Asia/Shanghai HH:MM */
+export function msToShanghaiTime(ms: number): string {
+  const d = new Date(ms + SHANGHAI_OFFSET_MS);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/** Convert UTC ms timestamp to Asia/Shanghai YYYY-MM-DD HH:MM */
+export function msToShanghaiDateTime(ms: number): string {
+  return `${msToShanghaiDate(ms)} ${msToShanghaiTime(ms)}`;
+}
+
+/** Parse 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' (Asia/Shanghai) to ms */
+export function parseEndParamToMs(end: string): number {
+  const trimmed = end.trim();
+  if (trimmed.includes(' ')) {
+    const [d, t] = trimmed.split(/\s+/);
+    return shanghaiToMs(d, t);
+  }
+  return shanghaiToMs(trimmed, '23:59');
+}
+
+/** Shift ISO calendar date YYYY-MM-DD by deltaDays */
+export function shiftCalendarDays(isoDate: string, deltaDays: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Build `end` string strictly before the earliest bar timestamp for pagination */
+export function computePrevEndParam(earliestMs: number, period: BarPeriod): string {
+  if (period === '1d' || period === '1w' || period === '1M') {
+    return shiftCalendarDays(msToShanghaiDate(earliestMs), -1);
+  }
+  return msToShanghaiDateTime(earliestMs - 60_000);
+}
+
+export function isIntradayPeriod(period: ChartPeriod): boolean {
+  return (
+    period === 'time' ||
+    period === '1m' ||
+    period === '5m' ||
+    period === '15m' ||
+    period === '30m' ||
+    period === '60m'
+  );
+}
+
+export function chartPeriodToBackend(period: ChartPeriod): BarPeriod {
+  return period === 'time' ? '1m' : period;
+}
+
+export function formatPrice(val: number | null | undefined, digits = 2): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  return val.toFixed(digits);
+}
+
+export function formatPct(val: number | null | undefined, showPlus = true): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  const sign = showPlus && val > 0 ? '+' : '';
+  return `${sign}${val.toFixed(2)}%`;
+}
+
+export function normalizeRateRatio(val: number | null | undefined): number {
+  if (val === null || val === undefined || Number.isNaN(val)) return 0;
+  return val > 1 ? val / 100 : val;
+}
+
+export function formatRatePct(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  return `${(normalizeRateRatio(val) * 100).toFixed(1)}%`;
+}
+
+/** Format amount in 元 (handles 亿元/万亿/万) */
+export function formatAmount(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  const abs = Math.abs(val);
+  if (abs >= 1e12) return `${(val / 1e12).toFixed(2)}万亿`;
+  if (abs >= 1e8) return `${(val / 1e8).toFixed(2)}亿`;
+  if (abs >= 1e4) return `${(val / 1e4).toFixed(1)}万`;
+  return `${val.toFixed(0)}元`;
+}
+
+/** Format market total amount in 亿 (input is 元 per SPEC, defensive fallback if already 亿) */
+export function formatMarketAmountYi(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  const yi = Math.abs(val) >= 1e6 ? val / 1e8 : val;
+  if (yi >= 10000) return `${(yi / 10000).toFixed(2)}万亿`;
+  return `${Math.round(yi)}亿`;
+}
+
+/** Format market cap in 元 to 亿 */
+export function formatMv(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '--';
+  if (Math.abs(val) >= 1e6) return `${(val / 1e8).toFixed(1)}亿`;
+  return `${val.toFixed(1)}亿`;
+}
+
+/** Format volume in 股 -> 手 / 万手 / 亿股 */
+export function formatVolumeShares(shares: number | null | undefined): string {
+  if (shares === null || shares === undefined || Number.isNaN(shares)) return '--';
+  const hands = shares / 100;
+  if (hands >= 1e8) return `${(hands / 1e8).toFixed(2)}亿手`;
+  if (hands >= 1e4) return `${(hands / 1e4).toFixed(1)}万手`;
+  return `${Math.round(hands)}手`;
+}
+
+export function pctColorClass(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val) || Math.abs(val) < 1e-6) {
+    return 'text-flat';
+  }
+  return val > 0 ? 'text-up' : 'text-down';
+}
+
+export function parseBoardLadder(
+  raw: Record<string, number> | string | null | undefined
+): Array<[number, number]> {
+  if (!raw) return [];
+  let obj: Record<string, number>;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw) as Record<string, number>;
+    } catch {
+      return [];
+    }
+  } else {
+    obj = raw;
+  }
+  return Object.entries(obj)
+    .map(([k, v]) => [Number(k), Number(v)] as [number, number])
+    .filter(([k, v]) => !Number.isNaN(k) && v > 0)
+    .sort((a, b) => b[0] - a[0]);
+}
+
+export const PERIOD_ITEMS: Array<{ key: ChartPeriod; label: string; short: string }> = [
+  { key: 'time', label: '分时', short: '分时' },
+  { key: '1m', label: '1分', short: '1m' },
+  { key: '5m', label: '5分', short: '5m' },
+  { key: '15m', label: '15分', short: '15m' },
+  { key: '30m', label: '30分', short: '30m' },
+  { key: '60m', label: '60分', short: '60m' },
+  { key: '1d', label: '日线', short: '日' },
+  { key: '1w', label: '周线', short: '周' },
+  { key: '1M', label: '月线', short: '月' },
+];
+
+export const ADJUST_LABELS: Record<AdjustMode, string> = {
+  qfq: '前复权',
+  hfq: '后复权',
+  none: '不复权',
+};
+
+export const BOARD_LABELS: Record<BoardType, string> = {
+  main: '主板',
+  chinext: '创业板',
+  star: '科创板',
+  bse: '北交所',
+};
+
+export const POOL_LABELS: Record<QuizPool, string> = {
+  all: '全部股票',
+  limitup: '当日涨停',
+  broken: '当日炸板',
+  first_board: '首板启动',
+  board2plus: '连板 ≥ 2',
+};
+
+export const MODE_LABELS: Record<JournalMode, string> = {
+  daily: '日线盲测',
+  minute: '分时盲测',
+  free: '自由回放',
+};
+
+export const ACTION_LABELS: Record<JournalAction, string> = {
+  buy: '买入',
+  sell: '卖出',
+  hold: '持有',
+  flat: '观望',
+};
+
+export const SENTIMENT_TIER_LABELS: Record<string, string> = {
+  ice: '冰点 (<25涨停)',
+  weak: '偏弱 (25-50涨停)',
+  normal: '温和 (50-85涨停)',
+  hot: '高潮 (>85涨停)',
+  low: '低迷 (<30涨停)',
+  mid: '震荡 (30-70涨停)',
+  high: '活跃 (>70涨停)',
+};
+
+export function formatSentimentTierLabel(key: string): string {
+  return SENTIMENT_TIER_LABELS[key] ?? key;
+}
+
+export function actionBadgeClass(action: JournalAction): string {
+  switch (action) {
+    case 'buy':
+      return 'badge-up';
+    case 'sell':
+      return 'badge-down';
+    case 'hold':
+      return 'badge-accent';
+    case 'flat':
+      return 'badge-muted';
+  }
+}
+
+/** Generate standard A-share 241 minute timestamps (09:30..11:30, 13:01..15:00) */
+export function getAShareMinuteTimes(): string[] {
+  const times: string[] = [];
+  for (let m = 9 * 60 + 30; m <= 11 * 60 + 30; m++) {
+    times.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+  }
+  for (let m = 13 * 60 + 1; m <= 15 * 60; m++) {
+    times.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+  }
+  return times;
+}
