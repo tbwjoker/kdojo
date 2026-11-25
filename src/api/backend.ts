@@ -46,7 +46,7 @@ export const backend = {
 
   async pickDataDirectory(): Promise<string | null> {
     if (!isTauriEnv()) {
-      return '/mock/fupan-store';
+      return '/mock/kdojo-store';
     }
     const selected = await openDialog({
       directory: true,

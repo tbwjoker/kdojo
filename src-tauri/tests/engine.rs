@@ -1,9 +1,9 @@
 use chrono::Datelike;
 use duckdb::Connection;
-use fupan_lib::backend::Backend;
-use fupan_lib::engine::Engine;
-use fupan_lib::model::{BarsResponse, JournalInput};
-use fupan_lib::time::{day, local, timestamp};
+use kdojo_lib::backend::Backend;
+use kdojo_lib::engine::Engine;
+use kdojo_lib::model::{BarsResponse, JournalInput};
+use kdojo_lib::time::{day, local, timestamp};
 use serde_json::{Value, json};
 use std::path::Path;
 use tempfile::TempDir;
@@ -718,7 +718,7 @@ fn journal_snapshots_stats_denominators_and_sqlite_persistence() {
         reopened.journal_delete(journal[0].id).unwrap(),
         json!({"ok":false})
     );
-    assert!(!fixture.directory.path().join("fupan.sqlite").exists());
+    assert!(!fixture.directory.path().join("kdojo.sqlite").exists());
     assert!(!fixture.directory.path().join("journal.sqlite").exists());
 }
 

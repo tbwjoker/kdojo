@@ -1,4 +1,4 @@
-# Fupan 数据构建器
+# KDojo 数据构建器
 
 完全离线构建 A 股 parquet store，不下载行情、不接券商、不下单。沿用旧版 `replay_pipeline` 的因果 ST 代理、涨跌停、连板、IPO 排除、出题和日志评估规则。需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)。
 
@@ -31,7 +31,7 @@ uv run replay-build --raw /path/to/raw --store /path/to/store --skip-minute
 uv run pytest
 ```
 
-不传 `--years` 构建全部日线年包；反复执行会使用 ZIP 签名、CSV CRC、月份哈希增量更新。可用 `uv run python run_background.py --raw /path/to/raw --store /path/to/store` 后台运行，日志与 PID 放在指定输出目录。不要同时构建同一 store，更新完成后重新选择数据目录或重启 Fupan。
+不传 `--years` 构建全部日线年包；反复执行会使用 ZIP 签名、CSV CRC、月份哈希增量更新。可用 `uv run python run_background.py --raw /path/to/raw --store /path/to/store` 后台运行，日志与 PID 放在指定输出目录。不要同时构建同一 store，更新完成后重新选择数据目录或重启 KDojo。
 
 ## 产物与单位
 
@@ -42,7 +42,7 @@ uv run pytest
 - `minute_index.parquet`、`names.parquet`：分钟范围和展示名索引（没有分钟包时可缺省）。`factors.parquet` 保留后复权因子与上市年龄。
 - `manifests/`、`flag_state/` 与 JSON 清单：增量构建状态。文件采用临时文件 + 原子替换，非整库原子更新。
 
-Fupan Rust 后端将量转换为股（×100）、日线额转换为元（×1000）、情绪额转换为元（×1e8）、市值转换为元（×10000）。成交额和成交量不复权。
+KDojo Rust 后端将量转换为股（×100）、日线额转换为元（×1000）、情绪额转换为元（×1e8）、市值转换为元（×10000）。成交额和成交量不复权。
 
 ## 可选验证与兼容 HTTP
 

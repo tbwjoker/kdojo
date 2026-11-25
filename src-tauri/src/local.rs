@@ -11,7 +11,7 @@ pub struct LocalDb {
 impl LocalDb {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory).map_err(data_error)?;
-        let connection = Connection::open(directory.join("fupan.sqlite")).map_err(data_error)?;
+        let connection = Connection::open(directory.join("kdojo.sqlite")).map_err(data_error)?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, payload TEXT NOT NULL);

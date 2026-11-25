@@ -14,7 +14,7 @@ export function FirstRunWizard({
   onCancel,
 }: FirstRunWizardProps) {
   const isMock = backend.isMockMode();
-  const [pathInput, setPathInput] = useState(isMock ? '/mock/fupan-store' : '');
+  const [pathInput, setPathInput] = useState(isMock ? '/mock/kdojo-store' : '');
   const [validating, setValidating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -59,7 +59,7 @@ export function FirstRunWizard({
           </span>
           <div>
             <h2 style={{ margin: 0, fontSize: '18px', color: 'var(--text-bright)' }}>
-              欢迎使用 复盘 Fupan
+              欢迎使用 KDojo
             </h2>
             <div class="text-muted" style={{ fontSize: '12px' }}>
               A 股专业看盘、情绪周期与盲测盘感训练桌面端
@@ -99,7 +99,7 @@ export function FirstRunWizard({
               type="text"
               class="input mono"
               style={{ flex: 1, height: '34px' }}
-              placeholder={isMock ? '/mock/fupan-store' : '点击右侧选择本地 store 文件夹...'}
+              placeholder={isMock ? '/mock/kdojo-store' : '点击右侧选择本地 store 文件夹...'}
               value={pathInput}
               onInput={(e) => setPathInput((e.target as HTMLInputElement).value)}
               onKeyDown={(e) => {

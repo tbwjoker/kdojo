@@ -65,7 +65,7 @@ def compare(legacy, store, probe):
                  store / 'minute_index.parquet', store / 'journal.sqlite',
                  legacy / 'replay_pipeline/api.py', legacy / 'replay_pipeline/config.py']
     signatures = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in protected if path.is_file()}
-    with TemporaryDirectory(prefix='fupan-legacy-') as temporary:
+    with TemporaryDirectory(prefix='kdojo-legacy-') as temporary:
         original_connect = sqlite3.connect
         sqlite3.connect = lambda *arguments, **keywords: original_connect(Path(temporary) / 'legacy.sqlite', check_same_thread=False)
         try:

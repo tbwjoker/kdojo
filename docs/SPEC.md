@@ -1,4 +1,4 @@
-# 复盘 Fupan — v0.2 规格
+# KDojo — v0.2 规格
 
 一个开源的 A 股**复盘与盘感训练**桌面软件。界面和操作参考 TradingView 桌面版（专业看盘布局、画线工具、指标、K 线回放），再加上 A 股短线特有的东西：涨停/炸板/连板梯队、市场情绪周期、盲测回放与判断日志。只做本机看盘与训练，**不接券商、不下单**。
 
@@ -7,7 +7,7 @@
 ## 目录与分工
 
 ```
-fupan/
+kdojo/
   docs/SPEC.md            本文件（接口契约；要改先在最终回复里提出）
   src-tauri/              Rust：数据引擎 + Tauri 命令 + 本地库（日志/自选/画线/设置）   ← Codex
   builder/                Python 数据构建器（从现有 pipeline 迁入，把 vendor zip 建成 store）← Codex
@@ -21,7 +21,7 @@ fupan/
 
 - 现成数据仓库（store）：`/Users/tbwjoker/Projects/Finance/replay/store/`，由 `/Users/tbwjoker/Projects/Finance/replay/pipeline/` 构建，格式见该目录 `README.md`“产物与单位”。约 21GB：`daily/<YYYY>.parquet`、`daily_flags/<YYYY>.parquet`、`sentiment.parquet`、`minute/<YYYY-MM>/<code>.parquet`（价格 int32 分）、`minute_index.parquet`、`names.parquet`、`factors.parquet`。日线 2000-04-03 起，分钟 2023-01-03 起。
 - app 通过设置项 `dataDir` 指向 store（首次运行若未设置：前端显示“选择数据目录”向导）。
-- 用户自己的东西（日志、自选、画线、设置）放在 app 自己的数据目录（Tauri `app_data_dir`）下的 `fupan.sqlite`，**不写进 store**。
+- 用户自己的东西（日志、自选、画线、设置）放在 app 自己的数据目录（Tauri `app_data_dir`）下的 `kdojo.sqlite`，**不写进 store**。
 - 原始数据包和 HuggingFace L2 数据有版权/用途限制，**任何数据文件都不能进 git**。
 
 ## 命令接口（前端 `invoke('<name>', {...})`，参数 camelCase；返回 JSON camelCase）
@@ -60,7 +60,7 @@ fupan/
 
 ## builder（Python，uv）
 
-把 `/Users/tbwjoker/Projects/Finance/replay/pipeline/` 迁入 `fupan/builder/`（不复制 `.venv`、日志、数据），去掉写死的本机路径：原始数据目录和 store 目录都由命令行参数给出。保留测试。README 写清楚：开源用户需要自备数据（目录格式），如何构建 store。L2 交叉核对等只对本机有效的验证改为可选。
+把 `/Users/tbwjoker/Projects/Finance/replay/pipeline/` 迁入 `kdojo/builder/`（不复制 `.venv`、日志、数据），去掉写死的本机路径：原始数据目录和 store 目录都由命令行参数给出。保留测试。README 写清楚：开源用户需要自备数据（目录格式），如何构建 store。L2 交叉核对等只对本机有效的验证改为可选。
 
 ## 前端（TradingView 式界面）
 

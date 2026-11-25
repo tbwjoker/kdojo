@@ -1,5 +1,5 @@
-use fupan_lib::engine::Engine;
-use fupan_lib::time::{day, timestamp};
+use kdojo_lib::engine::Engine;
+use kdojo_lib::time::{day, timestamp};
 use serde_json::json;
 use std::path::Path;
 

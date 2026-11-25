@@ -65,7 +65,7 @@ export function TopToolbar({
       {/* Brand + View Switcher */}
       <div class="brand-mark">
         <span class="brand-logo">复</span>
-        <span>复盘</span>
+        <span>KDojo</span>
       </div>
 
       <div class="nav-pills" role="tablist">

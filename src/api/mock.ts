@@ -448,10 +448,10 @@ function getStore(): MockMarketStore {
 }
 
 // LocalStorage persistence for mock user data
-const LS_SETTINGS = 'fupan_mock_settings_v1';
-const LS_WATCHLIST = 'fupan_mock_watchlist_v1';
-const LS_DRAWINGS = 'fupan_mock_drawings_v1';
-const LS_JOURNAL = 'fupan_mock_journal_v1';
+const LS_SETTINGS = 'kdojo_mock_settings_v1';
+const LS_WATCHLIST = 'kdojo_mock_watchlist_v1';
+const LS_DRAWINGS = 'kdojo_mock_drawings_v1';
+const LS_JOURNAL = 'kdojo_mock_journal_v1';
 
 const DEFAULT_WATCHLIST_CODES = [
   '601127.SH',
@@ -495,7 +495,7 @@ function getInitialSettings(): Settings {
   }
   if (saved) return saved;
   return {
-    dataDir: '/mock/fupan-store',
+    dataDir: '/mock/kdojo-store',
     theme: 'dark',
     upColor: 'red',
   };
@@ -799,7 +799,7 @@ export const mockApi = {
     const store = getStore();
     const settings = getInitialSettings();
     return {
-      dataDir: settings.dataDir ?? '/mock/fupan-store',
+      dataDir: settings.dataDir ?? '/mock/kdojo-store',
       dailyRange: [store.tradingDays[0], store.tradingDays[store.tradingDays.length - 1]],
       minuteRange: [store.minuteStartDate, store.tradingDays[store.tradingDays.length - 1]],
       symbolCount: MOCK_STOCKS.length,

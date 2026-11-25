@@ -1,4 +1,4 @@
-# Fupan Rust 后端
+# KDojo Rust 后端
 
 Tauri 2 + bundled DuckDB（内置 parquet，禁止自动下载扩展）+ bundled sqlite。默认 `desktop` feature 注册桌面应用；`--no-default-features` 可独立编译数据引擎和无 GUI 测速/对照工具。窗口设置保持 `tauri.conf.json` 原样。
 
@@ -33,7 +33,7 @@ Tauri 2 + bundled DuckDB（内置 parquet，禁止自动下载扩展）+ bundled
 ## 存储与安全
 
 - store 只读。目录设置经过结构与 parquet schema 校验；设置失败不会修改旧设置或丢失已加载引擎。没有分钟包的日线 store 也可用，`minuteRange=null`；缺名字时以代码展示。
-- 日志、自选、画线、设置仅放在 Tauri `app_data_dir/fupan.sqlite`，WAL 模式；不导入、不修改旧 store 的 `journal.sqlite`。
+- 日志、自选、画线、设置仅放在 Tauri `app_data_dir/kdojo.sqlite`，WAL 模式；不导入、不修改旧 store 的 `journal.sqlite`。
 - 数据与画线从不执行任何交易。没有网络行情、服务器或券商连接。Tauri 查询用后台线程执行，访问引擎/sqlite 串行化。sentiment、names、minute_index 在启动时索引；日线按股/年、分钟按股/月查询，使用有界内存缓存。
 - 日线成交量 ×100 为股，成交额 ×1000 为元；分钟量 ×100、额保持元；情绪额 ×1e8 为元；市值 ×10000 为元。量/额不复权。NaN 限价转换为 null/缺省，不重算涨停或连板真值。
 

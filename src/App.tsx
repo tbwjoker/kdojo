@@ -372,7 +372,7 @@ export default function App() {
     }
     const a = document.createElement('a');
     a.href = url;
-    a.download = `fupan_${isBlindHidden ? 'blind' : activePane.code}_${activePane.period}_${Date.now()}.png`;
+    a.download = `kdojo_${isBlindHidden ? 'blind' : activePane.code}_${activePane.period}_${Date.now()}.png`;
     a.click();
     pushToast('图表截图已导出 PNG', 'success');
   };
@@ -1276,7 +1276,7 @@ export default function App() {
   if (booting) {
     return (
       <div class="wizard-screen">
-        <div class="text-muted">正在启动 复盘 Fupan...</div>
+        <div class="text-muted">正在启动 KDojo...</div>
       </div>
     );
   }
