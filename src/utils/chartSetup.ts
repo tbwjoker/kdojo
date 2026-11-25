@@ -1,6 +1,7 @@
 import {
   registerIndicator,
   registerOverlay,
+  type AxisRange,
   type CandleType,
   type DeepPartial,
   type KLineData,
@@ -50,6 +51,81 @@ export interface TimeSharingExtendData {
   preClose: number;
   limitUp: number;
   limitDown: number;
+  theme?: ThemeMode;
+  upColor?: UpColorMode;
+}
+
+/**
+ * Compute Y-axis range for A-share intraday time-sharing chart:
+ * - Always includes preClose (昨收), symmetrically centered when intraday volatility is mild.
+ * - Automatically expands to limitUp / limitDown when intraday price approaches >=55% of the limit,
+ *   so limit lines appear directly on the price grid without squishing quiet days.
+ */
+export function computeTimeSharingYAxisRange(
+  defaultRange: AxisRange,
+  ext: TimeSharingExtendData | null
+): AxisRange {
+  if (!ext || !ext.preClose || Number.isNaN(ext.preClose) || ext.preClose <= 0) {
+    return defaultRange;
+  }
+  const { preClose, limitUp, limitDown } = ext;
+  const dataMin = defaultRange.realFrom;
+  const dataMax = defaultRange.realTo;
+  if (!Number.isFinite(dataMin) || !Number.isFinite(dataMax) || dataMax <= 0) {
+    return defaultRange;
+  }
+
+  // Defensive guard if adjustment mode (e.g. hfq) shifted prices far away from unadjusted preClose
+  const dataMid = (dataMin + dataMax) / 2;
+  if (Math.abs(dataMid - preClose) / preClose > 0.35) {
+    return defaultRange;
+  }
+
+  const upLimit = limitUp > preClose ? limitUp : preClose * 1.1;
+  const downLimit = limitDown > 0 && limitDown < preClose ? limitDown : preClose * 0.9;
+  const limitUpSpan = Math.max(0.01, upLimit - preClose);
+  const limitDownSpan = Math.max(0.01, preClose - downLimit);
+
+  const upDev = Math.max(0, dataMax - preClose);
+  const downDev = Math.max(0, preClose - dataMin);
+  const minHalf = Math.max(0.01, preClose * 0.006);
+
+  const nearUp = upDev >= limitUpSpan * 0.55;
+  const nearDown = downDev >= limitDownSpan * 0.55;
+
+  let lo: number;
+  let hi: number;
+
+  if (nearUp && nearDown) {
+    lo = Math.min(dataMin, downLimit);
+    hi = Math.max(dataMax, upLimit);
+  } else if (nearUp) {
+    hi = Math.max(dataMax, upLimit);
+    const belowPad = Math.max(downDev, (hi - preClose) * 0.22, minHalf);
+    lo = Math.min(dataMin, Math.max(downLimit, preClose - belowPad));
+  } else if (nearDown) {
+    lo = Math.min(dataMin, downLimit);
+    const abovePad = Math.max(upDev, (preClose - lo) * 0.22, minHalf);
+    hi = Math.max(dataMax, Math.min(upLimit, preClose + abovePad));
+  } else {
+    const half = Math.max(upDev, downDev, minHalf);
+    lo = Math.min(dataMin, Math.max(downLimit, preClose - half));
+    hi = Math.max(dataMax, Math.min(upLimit, preClose + half));
+  }
+
+  const span = Math.max(0.01, hi - lo);
+  return {
+    ...defaultRange,
+    from: lo,
+    to: hi,
+    range: span,
+    realFrom: lo,
+    realTo: hi,
+    realRange: span,
+    displayFrom: lo,
+    displayTo: hi,
+    displayRange: span,
+  };
 }
 
 let _registered = false;
@@ -275,37 +351,101 @@ export function ensureChartExtensionsRegistered(): void {
       const ext = indicator.extendData;
       if (!ext) return false;
 
-      const drawRefLine = (price: number, color: string, label: string, dash: number[]) => {
-        if (!price || Number.isNaN(price)) return;
-        const y = yAxis.convertToPixel(price);
-        if (y < bounding.top - 4 || y > bounding.top + bounding.height + 4) return;
+      const isLight = ext.theme === 'light';
+      const upHex = ext.upColor === 'green' ? '#26a69a' : '#ef5350';
+      const downHex = ext.upColor === 'green' ? '#ef5350' : '#26a69a';
+      const preCloseHex = isLight ? '#64748b' : '#94a3b8';
+      const pillBg = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(19, 23, 34, 0.88)';
+      const pillH = 16;
+
+      // Track vertical intervals of placed pills to avoid overlap
+      const placedYs: number[] = [];
+      const resolvePillY = (desiredTop: number): number => {
+        const minY = bounding.top + 3;
+        const maxY = bounding.top + bounding.height - pillH - 3;
+        let top = Math.max(minY, Math.min(maxY, desiredTop));
+        for (const used of placedYs) {
+          if (Math.abs(top - used) < pillH + 2) {
+            const below = used + pillH + 2;
+            const above = used - pillH - 2;
+            if (below <= maxY) top = below;
+            else if (above >= minY) top = above;
+          }
+        }
+        placedYs.push(top);
+        return top;
+      };
+
+      const drawPill = (text: string, color: string, desiredTop: number) => {
         ctx.save();
+        ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        const tw = Math.ceil(ctx.measureText(text).width) + 10;
+        const bx = bounding.left + bounding.width - tw - 4;
+        const by = resolvePillY(desiredTop);
+
+        ctx.fillStyle = pillBg;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1;
-        ctx.setLineDash(dash);
         ctx.beginPath();
-        ctx.moveTo(bounding.left, Math.round(y) + 0.5);
-        ctx.lineTo(bounding.left + bounding.width, Math.round(y) + 0.5);
+        const r = 3;
+        ctx.moveTo(bx + r, by);
+        ctx.lineTo(bx + tw - r, by);
+        ctx.quadraticCurveTo(bx + tw, by, bx + tw, by + r);
+        ctx.lineTo(bx + tw, by + pillH - r);
+        ctx.quadraticCurveTo(bx + tw, by + pillH, bx + tw - r, by + pillH);
+        ctx.lineTo(bx + r, by + pillH);
+        ctx.quadraticCurveTo(bx, by + pillH, bx, by + pillH - r);
+        ctx.lineTo(bx, by + r);
+        ctx.quadraticCurveTo(bx, by, bx + r, by);
+        ctx.closePath();
+        ctx.fill();
+        ctx.globalAlpha = 0.5;
         ctx.stroke();
+        ctx.globalAlpha = 1;
 
-        ctx.setLineDash([]);
-        ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-        const txt = `${label} ${price.toFixed(2)}`;
-        const tw = ctx.measureText(txt).width + 8;
-        const bx = bounding.left + bounding.width - tw - 6;
-        const by = Math.max(bounding.top + 2, Math.min(bounding.top + bounding.height - 16, y - 15));
-        ctx.fillStyle = 'rgba(19, 23, 34, 0.84)';
-        ctx.fillRect(bx, by, tw, 14);
         ctx.fillStyle = color;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(txt, bx + 4, by + 7);
+        ctx.fillText(text, bx + 5, by + pillH / 2 + 0.5);
         ctx.restore();
       };
 
-      drawRefLine(ext.preClose, '#94a3b8', '昨收', [4, 4]);
-      drawRefLine(ext.limitUp, 'rgba(239, 83, 80, 0.78)', '涨停', [3, 3]);
-      drawRefLine(ext.limitDown, 'rgba(38, 166, 154, 0.78)', '跌停', [3, 3]);
+      const drawRefLine = (
+        price: number,
+        color: string,
+        label: string,
+        dash: number[],
+        edgeKind?: 'up' | 'down'
+      ) => {
+        if (!price || Number.isNaN(price)) return;
+        const y = yAxis.convertToPixel(price);
+        const topEdge = bounding.top;
+        const bottomEdge = bounding.top + bounding.height;
+
+        if (y >= topEdge - 2 && y <= bottomEdge + 2) {
+          const clampedY = Math.max(topEdge + 1, Math.min(bottomEdge - 1, y));
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.setLineDash(dash);
+          ctx.beginPath();
+          ctx.moveTo(bounding.left, Math.round(clampedY) + 0.5);
+          ctx.lineTo(bounding.left + bounding.width, Math.round(clampedY) + 0.5);
+          ctx.stroke();
+          ctx.restore();
+
+          drawPill(`${label} ${price.toFixed(2)}`, color, clampedY - pillH / 2);
+        } else if (edgeKind === 'up' && y < topEdge) {
+          drawPill(`▲ ${label} ${price.toFixed(2)}`, color, topEdge + 4);
+        } else if (edgeKind === 'down' && y > bottomEdge) {
+          drawPill(`▼ ${label} ${price.toFixed(2)}`, color, bottomEdge - pillH - 4);
+        }
+      };
+
+      // Draw limits first so top/bottom edge pills claim corners before preClose
+      drawRefLine(ext.limitUp, upHex, '涨停', [3, 3], 'up');
+      drawRefLine(ext.limitDown, downHex, '跌停', [3, 3], 'down');
+      drawRefLine(ext.preClose, preCloseHex, '昨收', [4, 4]);
       return false; // return false so KLineChart ALSO renders the 'avg' yellow line figure!
     },
   });

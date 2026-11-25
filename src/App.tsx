@@ -165,6 +165,7 @@ export default function App() {
   const [blind, setBlind] = useState<BlindSession | null>(null);
   const [blindConfidence, setBlindConfidence] = useState<number>(3);
   const steppingRef = useRef(false);
+  const replaySwitchSeqRef = useRef(0);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -377,17 +378,36 @@ export default function App() {
   };
 
   // ========== BAR REPLAY ENGINE ==========
+  const resolvePrevTradingDay = useCallback(async (date: string): Promise<string> => {
+    const days = await backend.getTradingDays(shiftCalendarDays(date, -25), date);
+    const before = days.filter((d) => d < date);
+    return before.length > 0 ? before[before.length - 1] : shiftCalendarDays(date, -1);
+  }, []);
+
   const buildReplayTimeline = useCallback(
     async (
       period: ChartPeriod,
       startDate: string,
-      startTime?: string
+      startTime?: string,
+      opts?: { floorToCursor?: boolean }
     ): Promise<ReplaySession['timeline']> => {
       const maxDate = meta?.dailyRange[1] ?? shiftCalendarDays(startDate, 365);
+      const floorToCursor = Boolean(opts?.floorToCursor);
+
       if (period === 'time') {
         const times = getAShareMinuteTimes();
-        const startSlot = startTime && times.includes(startTime) ? startTime : '09:30';
-        const sIdx = Math.max(0, times.indexOf(startSlot));
+        let sIdx = 0;
+        if (startTime) {
+          if (floorToCursor) {
+            for (let i = 0; i < times.length; i++) {
+              if (times[i] <= startTime) sIdx = i;
+              else break;
+            }
+          } else {
+            const exact = times.indexOf(startTime);
+            sIdx = exact >= 0 ? exact : 0;
+          }
+        }
         return times.slice(sIdx).map((t) => ({
           ms: shanghaiToMs(startDate, t),
           end: `${startDate} ${t}`,
@@ -398,33 +418,81 @@ export default function App() {
         }));
       }
 
+      if (period === '1d' || period === '1w' || period === '1M') {
+        // Switching from mid-day intraday (< 15:00) to daily/weekly/monthly MUST NOT leak the unclosed current day
+        const effectiveStart =
+          floorToCursor && startTime && startTime < '15:00'
+            ? await resolvePrevTradingDay(startDate)
+            : startDate;
+        const days = await backend.getTradingDays(effectiveStart, maxDate);
+        if (days.length === 0) return [];
+
+        if (period === '1d') {
+          return days.map((d) => ({
+            ms: shanghaiToMs(d, '15:00'),
+            end: d,
+            date: d,
+            open: 0,
+            close: 0,
+          }));
+        }
+
+        // For 1w / 1M: keep timeline[0] anchored strictly at days[0] so switching mid-week/mid-month never leaks future days
+        const hd = buildHigherPeriodDays(days, period);
+        const anchorDay = days[0];
+        const seq = hd.length > 0 && hd[0] > anchorDay ? [anchorDay, ...hd] : hd;
+        return seq.map((d) => ({
+          ms: shanghaiToMs(d, '15:00'),
+          end: d,
+          date: d,
+          open: 0,
+          close: 0,
+        }));
+      }
+
+      // Intraday 1m / 5m / 15m / 30m / 60m across up to 25 trading days forward
       const days = await backend.getTradingDays(startDate, maxDate);
       if (days.length === 0) return [];
 
-      if (period === '1d') {
-        return days.map((d) => ({
-          ms: shanghaiToMs(d, '15:00'),
-          end: d,
-          date: d,
-          open: 0,
-          close: 0,
-        }));
-      }
-      if (period === '1w' || period === '1M') {
-        const hd = buildHigherPeriodDays(days, period);
-        return hd.map((d) => ({
-          ms: shanghaiToMs(d, '15:00'),
-          end: d,
-          date: d,
-          open: 0,
-          close: 0,
-        }));
-      }
-
-      // Intraday 1m / 5m / 15m / 30m / 60m across up to 20 trading days forward
       const slots = buildIntradaySlotsForPeriod(period);
       const daySlice = days.slice(0, period === '1m' ? 5 : 25);
       const tl: ReplaySession['timeline'] = [];
+
+      if (floorToCursor && startTime) {
+        let floorIdx = -1;
+        for (let i = 0; i < slots.length; i++) {
+          if (slots[i] <= startTime) floorIdx = i;
+          else break;
+        }
+        if (floorIdx < 0) {
+          // Cursor is earlier than the first completed bar of startDate (e.g. 09:32 -> 15m/60m); anchor at prev trading day close
+          const prevDay = await resolvePrevTradingDay(startDate);
+          tl.push({
+            ms: shanghaiToMs(prevDay, '15:00'),
+            end: `${prevDay} 15:00`,
+            date: prevDay,
+            time: '15:00',
+            open: 0,
+            close: 0,
+          });
+        }
+        for (const d of daySlice) {
+          const startSlotIdx = d === startDate && floorIdx >= 0 ? floorIdx : 0;
+          for (let i = startSlotIdx; i < slots.length; i++) {
+            const t = slots[i];
+            tl.push({
+              ms: shanghaiToMs(d, t),
+              end: `${d} ${t}`,
+              date: d,
+              time: t,
+              open: 0,
+              close: 0,
+            });
+          }
+        }
+        return tl;
+      }
+
       for (const d of daySlice) {
         for (const t of slots) {
           if (d === startDate && startTime && t < startTime) continue;
@@ -440,7 +508,7 @@ export default function App() {
       }
       return tl;
     },
-    [meta]
+    [meta, resolvePrevTradingDay]
   );
 
   const startReplayAt = useCallback(
@@ -450,10 +518,15 @@ export default function App() {
       period: ChartPeriod,
       startDate: string,
       startTime?: string,
-      preserveAccount?: ReplaySession['account']
+      preserveAccount?: ReplaySession['account'],
+      opts?: { floorToCursor?: boolean; fallbackClose?: number }
     ) => {
+      const seq = ++replaySwitchSeqRef.current;
       try {
-        const timeline = await buildReplayTimeline(period, startDate, startTime);
+        const timeline = await buildReplayTimeline(period, startDate, startTime, {
+          floorToCursor: opts?.floorToCursor,
+        });
+        if (seq !== replaySwitchSeqRef.current) return;
         if (timeline.length === 0) {
           pushToast('所选起始日期之后无可用交易日', 'warn');
           return;
@@ -467,8 +540,9 @@ export default function App() {
           limit: 2,
           adjust: activePane.adjust,
         });
+        if (seq !== replaySwitchSeqRef.current) return;
         const curBar = resp.bars[resp.bars.length - 1];
-        const lastClose = curBar?.close ?? 0;
+        const lastClose = curBar?.close ?? opts?.fallbackClose ?? 0;
 
         setBlind(null);
         setView('chart');
@@ -493,14 +567,39 @@ export default function App() {
         });
         bumpPaneReload(activePane.id);
         pushToast(
-          `已开启回放：${resp.name || name} @ ${first.time ? `${first.date} ${first.time}` : first.date}`,
-          'success'
+          curBar
+            ? `已开启回放：${resp.name || name} @ ${first.time ? `${first.date} ${first.time}` : first.date}`
+            : `已切换回放周期至 ${period}（${first.date} 暂无该周期历史数据）`,
+          curBar ? 'success' : 'warn'
         );
       } catch (err) {
-        pushToast(err instanceof Error ? err.message : '启动回放失败', 'error');
+        if (seq === replaySwitchSeqRef.current) {
+          pushToast(err instanceof Error ? err.message : '启动回放失败', 'error');
+        }
       }
     },
     [activePane.adjust, activePane.id, buildReplayTimeline, bumpPaneReload, pushToast, updateActivePane]
+  );
+
+  const handleReplayChangePeriod = useCallback(
+    (nextPeriod: ChartPeriod) => {
+      if (!replay || replay.phase !== 'active') return;
+      // Pause immediately so playback interval cannot advance while switching period
+      setReplay((r) => (r ? { ...r, playing: false } : null));
+      const frontierTime = isIntradayPeriod(replay.period)
+        ? replay.cursorTime ?? '15:00'
+        : '15:00';
+      void startReplayAt(
+        replay.code,
+        replay.name,
+        nextPeriod,
+        replay.cursorDate,
+        frontierTime,
+        replay.account,
+        { floorToCursor: true, fallbackClose: replay.lastClose }
+      );
+    },
+    [replay, startReplayAt]
   );
 
   const handleToggleReplay = () => {
@@ -1239,14 +1338,7 @@ export default function App() {
         onOpenSearch={() => setSearchModal({ open: true, initialQuery: '', mode: 'switch' })}
         onChangePeriod={(p) => {
           if (replay?.phase === 'active') {
-            void startReplayAt(
-              replay.code,
-              replay.name,
-              p,
-              replay.cursorDate,
-              replay.cursorTime,
-              replay.account
-            );
+            handleReplayChangePeriod(p);
           } else {
             updateActivePane({ period: p });
           }
@@ -1375,18 +1467,7 @@ export default function App() {
                 void stepReplayForward();
               }}
               onReplaySpeed={(speed) => setReplay((r) => (r ? { ...r, speed } : null))}
-              onReplayChangePeriod={(p) => {
-                if (replay && replay.phase === 'active') {
-                  void startReplayAt(
-                    replay.code,
-                    replay.name,
-                    p,
-                    replay.cursorDate,
-                    replay.cursorTime,
-                    replay.account
-                  );
-                }
-              }}
+              onReplayChangePeriod={handleReplayChangePeriod}
               onReplayJumpRealtime={() => {
                 setReplay(null);
                 bumpPaneReload(activePane.id);

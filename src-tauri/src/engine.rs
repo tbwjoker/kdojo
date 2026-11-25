@@ -480,32 +480,32 @@ impl Engine {
                         .and_then(|name| name.to_str())
                         .and_then(|year| year.parse::<i32>().ok())
                         .is_some_and(|year| {
-                            year > local(end)
-                                .map(|time| time.year() + i32::from(period == "1w"))
-                                .unwrap_or(i32::MAX)
+                            year > local(end).map(|time| time.year()).unwrap_or(i32::MAX)
                         })
                 {
                     continue;
                 }
-                records.extend(self.daily_year(code, path)?.iter().cloned());
+                records.extend(
+                    self.daily_year(code, path)?
+                        .iter()
+                        .filter(|record| record.bar.t <= end)
+                        .cloned(),
+                );
                 records.sort_by_key(|record| record.bar.t);
                 if aggregate_daily(
                     records.iter().map(|record| record.bar.clone()).collect(),
                     period,
                 )?
-                .iter()
-                .filter(|bar| bar.t <= end)
-                .count()
+                .len()
                     > limit
                 {
                     break;
                 }
             }
-            let mut grouped = aggregate_daily(
+            let grouped = aggregate_daily(
                 records.iter().map(|record| record.bar.clone()).collect(),
                 period,
             )?;
-            grouped.retain(|bar| bar.t <= end);
             has_more = grouped.len() > limit;
             if let Some(first) = grouped.get(grouped.len().saturating_sub(limit)) {
                 let first_key = daily_key(first.t, period)?;
@@ -513,7 +513,7 @@ impl Engine {
                 let mut selected = Vec::new();
                 for record in records {
                     let key = daily_key(record.bar.t, period)?;
-                    if key >= first_key && key <= last_key && record.bar.t <= end {
+                    if key >= first_key && key <= last_key {
                         selected.push(record);
                     }
                 }
@@ -898,7 +898,6 @@ fn scale_bar(bar: &mut Bar, scale: f64) -> Result<()> {
 }
 
 fn merge(target: &mut Bar, next: &Bar) {
-    target.t = next.t;
     target.high = target.high.max(next.high);
     target.low = target.low.min(next.low);
     target.close = next.close;

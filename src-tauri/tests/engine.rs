@@ -342,13 +342,13 @@ fn five_and_sixty_minute_auction_and_lunch_boundaries() {
 }
 
 #[test]
-fn weekly_monthly_ohlc_units_and_closed_periods() {
+fn weekly_monthly_ohlc_units_and_forming_periods() {
     let fixture = Fixture::new();
     let mut engine = fixture.engine();
     let weekly = bars(&mut engine, "1w", json!("2024-01-05"), 2, "none");
     assert_eq!(
         local(weekly.bars[0].t).unwrap().date().to_string(),
-        "2023-12-29"
+        "2023-12-25"
     );
     assert_eq!(weekly.bars[1].open, 10.);
     assert_eq!(weekly.bars[1].close, 12.);
@@ -359,14 +359,88 @@ fn weekly_monthly_ohlc_units_and_closed_periods() {
     assert_eq!(month.bars[0].volume, 230000.);
     assert_eq!(month.bars[0].amount, 23_000_000.);
     let partial = bars(&mut engine, "1w", json!("2024-01-02"), 1, "qfq");
-    assert_eq!(partial.bars[0].open, 10.);
+    assert_eq!(partial.bars[0].open, 5.);
     assert_eq!(partial.bars[0].close, 10.);
     assert_eq!(partial.bars[0].high, 11.);
-    assert_eq!(partial.bars[0].pre_close, Some(10.));
+    assert_eq!(partial.bars[0].pre_close, Some(5.));
+    assert_eq!(partial.bars[0].volume, 20000.);
+    assert_eq!(partial.bars[0].amount, 2_000_000.);
     assert_eq!(
         local(partial.bars[0].t).unwrap().date().to_string(),
-        "2023-12-29"
+        "2024-01-01"
     );
+}
+
+#[test]
+fn wednesday_end_only_aggregates_monday_through_wednesday() {
+    let fixture = Fixture::new();
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET open=12,high=15,low=8,close=13,volume=200,amount=2000 WHERE date='2024-01-02';
+         UPDATE original SET open=14,high=16,low=7,close=15,volume=300,amount=3000 WHERE date='2024-01-03';
+         UPDATE original SET open=900,high=9999,low=0.01,close=999,volume=9999,amount=9999,hfq=NULL WHERE date>'2024-01-03'",
+    );
+    let mut engine = fixture.engine();
+    for period in ["1w", "1M"] {
+        for (adjust, expected) in [
+            ("none", (10., 16., 7., 15.)),
+            ("qfq", (2.5, 16., 2.25, 15.)),
+            ("hfq", (10., 64., 9., 60.)),
+        ] {
+            let response = bars(&mut engine, period, json!("2024-01-03"), 2, adjust);
+            let partial = response.bars.last().unwrap();
+            assert_eq!(partial.t, timestamp(day("2024-01-01").unwrap(), 15, 0));
+            assert_eq!(
+                (partial.open, partial.high, partial.low, partial.close),
+                expected,
+                "{period}/{adjust}"
+            );
+            assert_eq!(partial.volume, 60000.);
+            assert_eq!(partial.amount, 6_000_000.);
+            assert_eq!(partial.turnover, Some(3.));
+        }
+        let intraday = bars(&mut engine, period, json!("2024-01-03 14:59"), 1, "none");
+        let partial = &intraday.bars[0];
+        assert_eq!(
+            (partial.open, partial.high, partial.low, partial.close),
+            (10., 15., 8., 13.)
+        );
+        assert_eq!(partial.volume, 30000.);
+        assert_eq!(partial.amount, 3_000_000.);
+        let suspended = engine
+            .bars(
+                "000001.SZ",
+                period,
+                Some(&json!("2024-01-03")),
+                Some(1),
+                Some("qfq"),
+            )
+            .unwrap();
+        assert_eq!(suspended.bars[0].open, 5.);
+        assert_eq!(suspended.bars[0].close, 13.);
+        assert_eq!(suspended.bars[0].volume, 30000.);
+    }
+}
+
+#[test]
+fn weekly_monthly_pagination_matches_all_bars_without_duplicate_periods() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    for period in ["1w", "1M"] {
+        let all = bars(&mut engine, period, json!("2024-01-17"), 5000, "none");
+        assert!(!all.has_more);
+        let mut end = json!("2024-01-17");
+        for (index, expected) in all.bars.rchunks(2).enumerate() {
+            let page = bars(&mut engine, period, end, 2, "none");
+            assert_eq!(
+                serde_json::to_value(&page.bars).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{period} page {index}"
+            );
+            assert_eq!(page.has_more, (index + 1) * 2 < all.bars.len());
+            end = json!(page.bars[0].t - 1);
+        }
+    }
 }
 
 #[test]
@@ -443,13 +517,15 @@ fn iso_week_crossing_year_does_not_leak_or_duplicate_the_future_part() {
         &store.join("daily_flags/2019.parquet"),
     );
     let mut engine = fixture.engine();
-    let closed = bars(&mut engine, "1w", json!("2018-12-31"), 1, "qfq");
+    let partial = bars(&mut engine, "1w", json!("2018-12-31"), 1, "qfq");
     assert_eq!(
-        local(closed.bars[0].t).unwrap().date().to_string(),
-        "2018-12-28"
+        local(partial.bars[0].t).unwrap().date().to_string(),
+        "2018-12-31"
     );
-    assert_eq!(closed.bars[0].high, 11.);
+    assert_eq!(partial.bars[0].high, 11.);
+    assert_eq!(partial.bars[0].volume, 10000.);
     let week = bars(&mut engine, "1w", json!("2019-01-02"), 1, "none");
+    assert_eq!(week.bars[0].t, partial.bars[0].t);
     assert_eq!(week.bars[0].high, 111111.);
     assert_eq!(week.bars[0].volume, 20000.);
     let older = bars(&mut engine, "1w", json!(week.bars[0].t - 1), 1, "none");

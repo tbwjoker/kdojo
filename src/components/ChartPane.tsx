@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   dispose,
   init,
+  type AxisRange,
   type Chart,
   type Crosshair,
   type KLineData,
@@ -20,6 +21,7 @@ import type {
 import type { ChartPaneConfig, DrawingToolId, SimTradeMark } from '../state/types';
 import {
   buildChartStyles,
+  computeTimeSharingYAxisRange,
   ensureChartExtensionsRegistered,
   type TimeSharingExtendData,
 } from '../utils/chartSetup';
@@ -146,6 +148,20 @@ function klineToBar(k: KLineData): Bar {
 }
 
 const USER_DRAWING_GROUP = 'user_drawings';
+const TIME_SHARING_TOTAL_BARS = 241;
+const DEFAULT_OFFSET_RIGHT_PX = 48;
+
+const DEFAULT_VISIBLE_BARS: Record<ChartPeriod, number> = {
+  time: TIME_SHARING_TOTAL_BARS,
+  '1m': 241,  // 约 1 个交易日
+  '5m': 144,  // 约 3 个交易日 (48 * 3)
+  '15m': 128, // 约 8 个交易日 (16 * 8)
+  '30m': 120, // 约 15 个交易日 (8 * 15)
+  '60m': 100, // 约 25 个交易日 (4 * 25)
+  '1d': 120,  // 约半年日线
+  '1w': 100,  // 约 2 年周线
+  '1M': 60,   // 约 5 年月线
+};
 
 export function ChartPane({
   config,
@@ -176,10 +192,17 @@ export function ChartPane({
   const restoringDrawingsRef = useRef(false);
   const subPaneIdsRef = useRef<Map<string, string>>(new Map());
   const timeSharingExtRef = useRef<TimeSharingExtendData | null>(null);
+  const userZoomByPeriodRef = useRef<Partial<Record<ChartPeriod, number>>>({});
+  const timeZoomedByUserRef = useRef(false);
+  const appliedInitialViewportRef = useRef(false);
 
   // Latest props inside refs for KLineChart closures
   const configRef = useRef(config);
   configRef.current = config;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const upColorRef = useRef(upColor);
+  upColorRef.current = upColor;
   const endParamRef = useRef(endParam);
   endParamRef.current = endParam;
   const blindMaskRef = useRef(blindMask);
@@ -286,6 +309,51 @@ export function ChartPane({
     [attachOverlayCallbacks]
   );
 
+  // Apply horizontal barSpace & right offset for the active period:
+  // - 'time': auto-fit full A-share trading day (09:30–15:00, 241 bars, no trailing blank in normal mode)
+  // - K-line periods: keep user's zoom if previously zoomed on this period; otherwise apply sensible default bar count
+  const applyViewportForPeriod = useCallback(
+    (chart: Chart, period: ChartPeriod, loadedCount: number): boolean => {
+      const mainSize = chart.getSize('candle_pane', 'main');
+      const mainWidth =
+        mainSize && mainSize.width > 0
+          ? mainSize.width
+          : Math.max(0, (containerRef.current?.clientWidth ?? 0) - 64);
+      if (mainWidth <= 0) return false;
+
+      if (period === 'time') {
+        const isCappedSession = Boolean(endParamRef.current);
+        const totalSlots = isCappedSession
+          ? Math.max(TIME_SHARING_TOTAL_BARS, loadedCount)
+          : Math.max(1, loadedCount || TIME_SHARING_TOTAL_BARS);
+        const barSpace = Math.max(0.5, Math.min(50, mainWidth / totalSlots));
+        const remainingSlots = isCappedSession
+          ? Math.max(0, totalSlots - Math.max(1, loadedCount))
+          : 0;
+        chart.setBarSpace(barSpace);
+        chart.setOffsetRightDistance(remainingSlots * barSpace);
+        return true;
+      }
+
+      const savedSpace = userZoomByPeriodRef.current[period];
+      if (typeof savedSpace === 'number' && savedSpace > 0) {
+        chart.setBarSpace(savedSpace);
+        chart.setOffsetRightDistance(DEFAULT_OFFSET_RIGHT_PX);
+        return true;
+      }
+
+      const target = DEFAULT_VISIBLE_BARS[period];
+      const effectiveBars =
+        loadedCount > 0 ? Math.min(target, Math.max(24, loadedCount)) : target;
+      const usableWidth = Math.max(120, mainWidth - DEFAULT_OFFSET_RIGHT_PX);
+      const barSpace = Math.max(1.5, Math.min(24, usableWidth / effectiveBars));
+      chart.setBarSpace(barSpace);
+      chart.setOffsetRightDistance(DEFAULT_OFFSET_RIGHT_PX);
+      return true;
+    },
+    []
+  );
+
   // Initialize KLineChart v10 instance once
   useEffect(() => {
     ensureChartExtensionsRegistered();
@@ -295,6 +363,12 @@ export function ChartPane({
     const chart = init(el, {
       locale: 'zh-CN',
       timezone: 'Asia/Shanghai',
+      layout: {
+        barSpaceLimit: {
+          min: 0.5,
+          max: 50,
+        },
+      },
       styles: buildChartStyles({
         theme,
         upColorMode: upColor,
@@ -305,7 +379,18 @@ export function ChartPane({
     if (!chart) return;
     chartRef.current = chart;
 
-    chart.setOffsetRightDistance(48);
+    const candleYAxisCreateRange = ({ defaultRange }: { defaultRange: AxisRange }) => {
+      if (configRef.current.period === 'time' && timeSharingExtRef.current) {
+        return computeTimeSharingYAxisRange(defaultRange, timeSharingExtRef.current);
+      }
+      return defaultRange;
+    };
+
+    chart.overrideYAxis({
+      paneId: 'candle_pane',
+      createRange: candleYAxisCreateRange,
+    });
+    chart.setOffsetRightDistance(DEFAULT_OFFSET_RIGHT_PX);
 
     // Configure v10 DataLoader
     chart.setDataLoader({
@@ -369,6 +454,8 @@ export function ChartPane({
                 preClose: di.preClose,
                 limitUp: di.limitUp,
                 limitDown: di.limitDown,
+                theme: themeRef.current,
+                upColor: upColorRef.current,
               };
             } catch {
               const firstOpen = bars[0].open;
@@ -376,6 +463,8 @@ export function ChartPane({
                 preClose: firstOpen,
                 limitUp: Math.round(firstOpen * 110) / 100,
                 limitDown: Math.round(firstOpen * 90) / 100,
+                theme: themeRef.current,
+                upColor: upColorRef.current,
               };
             }
           }
@@ -398,12 +487,36 @@ export function ChartPane({
               tsExt?.preClose ?? last?.preClose ?? prev?.close ?? null
             );
 
-            // Update TIMESHARING_LINES extendData if present
+            // Update TIMESHARING_LINES extendData & force Y-axis rebuild with time-sharing range
             if (cfg.period === 'time' && tsExt) {
               chart.overrideIndicator({
                 name: 'TIMESHARING_LINES',
                 paneId: 'candle_pane',
                 extendData: tsExt,
+              });
+            }
+            chart.overrideYAxis({
+              paneId: 'candle_pane',
+              createRange: candleYAxisCreateRange,
+            });
+
+            if (cfg.period === 'time') {
+              timeZoomedByUserRef.current = false;
+            }
+            appliedInitialViewportRef.current = applyViewportForPeriod(
+              chart,
+              cfg.period,
+              klineBars.length
+            );
+            if (!appliedInitialViewportRef.current) {
+              window.requestAnimationFrame(() => {
+                if (chartRef.current === chart && mySeq === loadSeqRef.current) {
+                  appliedInitialViewportRef.current = applyViewportForPeriod(
+                    chart,
+                    cfg.period,
+                    klineBars.length
+                  );
+                }
               });
             }
 
@@ -432,6 +545,17 @@ export function ChartPane({
       unsubscribeBar: () => {
         streamCbRef.current = null;
       },
+    });
+
+    // Track user zoom per period so subsequent loads / period switches respect user preference
+    chart.subscribeAction('onZoom', () => {
+      const p = configRef.current.period;
+      const barSpace = chart.getBarSpace().bar;
+      if (p === 'time') {
+        timeZoomedByUserRef.current = true;
+      } else if (barSpace > 0) {
+        userZoomByPeriodRef.current[p] = barSpace;
+      }
     });
 
     // Crosshair move -> live OHLCV HUD
@@ -470,6 +594,15 @@ export function ChartPane({
 
     const ro = new ResizeObserver(() => {
       chart.resize();
+      const p = configRef.current.period;
+      const len = chart.getDataList().length;
+      if (len > 0) {
+        if (p === 'time' && !timeZoomedByUserRef.current) {
+          applyViewportForPeriod(chart, 'time', len);
+        } else if (p !== 'time' && !appliedInitialViewportRef.current) {
+          appliedInitialViewportRef.current = applyViewportForPeriod(chart, p, len);
+        }
+      }
     });
     ro.observe(el);
 
@@ -479,7 +612,7 @@ export function ChartPane({
       dispose(el);
       chartRef.current = null;
     };
-  }, [restoreDrawings]);
+  }, [applyViewportForPeriod, restoreDrawings]);
 
   // Register imperative handle for parent (screenshot, drawing controls, stream push)
   useEffect(() => {
@@ -518,6 +651,9 @@ export function ChartPane({
         setHudBar(bar);
         if (chart) {
           const list = chart.getDataList();
+          if (configRef.current.period === 'time' && !timeZoomedByUserRef.current) {
+            applyViewportForPeriod(chart, 'time', list.length);
+          }
           const prev = list.length > 1 ? list[list.length - 2] : null;
           setPrevCloseForHud(
             timeSharingExtRef.current?.preClose ?? bar.preClose ?? prev?.close ?? null
@@ -527,7 +663,7 @@ export function ChartPane({
     };
     registerHandle(config.id, handle);
     return () => registerHandle(config.id, null);
-  }, [config.id, theme, registerHandle, persistDrawings]);
+  }, [config.id, theme, registerHandle, persistDrawings, applyViewportForPeriod]);
 
   // Update styles whenever theme, upColor, candleType, or period ('time' vs candle) changes
   useEffect(() => {
@@ -541,6 +677,18 @@ export function ChartPane({
         isTimeSharing: config.period === 'time',
       })
     );
+    if (config.period === 'time' && timeSharingExtRef.current) {
+      timeSharingExtRef.current = {
+        ...timeSharingExtRef.current,
+        theme,
+        upColor,
+      };
+      chart.overrideIndicator({
+        name: 'TIMESHARING_LINES',
+        paneId: 'candle_pane',
+        extendData: timeSharingExtRef.current,
+      });
+    }
   }, [theme, upColor, config.candleType, config.period]);
 
   // Update date formatter (Shanghai time + Blind Test T-n masking)
