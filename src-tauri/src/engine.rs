@@ -289,6 +289,7 @@ impl Engine {
             .filter(|symbol| {
                 symbol.code.to_lowercase().starts_with(&query)
                     || symbol.name.to_lowercase().contains(&query)
+                    || (query.is_ascii() && pinyin_initials(&symbol.name).starts_with(&query))
             })
             .take(limit)
             .cloned()
@@ -961,4 +962,24 @@ fn aggregate_minute(bars: Vec<Bar>, period: u32, end: i64) -> Vec<Bar> {
         }
     }
     grouped.into_values().collect()
+}
+
+/// 名称的拼音首字母（小写），非汉字字符原样保留（如 "*ST" → "*st"）。
+fn pinyin_initials(name: &str) -> String {
+    use pinyin::ToPinyin;
+    name.chars()
+        .map(|c| match c.to_pinyin() {
+            Some(p) => p.first_letter().to_owned(),
+            None => c.to_lowercase().to_string(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod pinyin_tests {
+    #[test]
+    fn initials() {
+        assert_eq!(super::pinyin_initials("贵州茅台"), "gzmt");
+        assert_eq!(super::pinyin_initials("*ST天山"), "*stts");
+    }
 }
