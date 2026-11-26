@@ -3,7 +3,7 @@ name = "replay-pipeline"
 version = "0.1.0"
 description = "Local A-share replay data pipeline and API"
 requires-python = ">=3.12"
-dependencies = ["duckdb>=1.4", "fastapi>=0.115", "uvicorn>=0.32", "pyarrow>=18", "numpy>=2", "pandas>=2.2"]
+dependencies = ["duckdb>=1.4", "fastapi>=0.115", "uvicorn>=0.32", "pyarrow>=18", "numpy>=2", "pandas>=2.2", "requests>=2.32", "openpyxl>=3.1", "baostock>=0.8.9"]
 
 [dependency-groups]
 dev = ["pytest>=8", "httpx>=0.28"]
@@ -22,5 +22,6 @@ packages = ["replay_pipeline"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 tmp_path_retention_count = 1
 tmp_path_retention_policy = "none"

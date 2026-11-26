@@ -152,7 +152,7 @@ def minute_member(filename):
     if not table.num_rows:
         return key, {'stamp': stamp, 'hash_version': 2, 'months': {}}
     raw_code = table['code'][0].as_py()
-    if not raw_code.startswith(('sh', 'sz')):
+    if not raw_code.startswith(('sh', 'sz', 'bj')):
         return key, {'stamp': stamp, 'hash_version': 2, 'months': {}}
     code = f'{raw_code[2:]}.{raw_code[:2].upper()}'
     table = table.sort_by([('datetime', 'ascending')])
@@ -228,7 +228,7 @@ def build_minutes(store, years, workers, raw):
         write_table(pa.Table.from_pandas(latest, preserve_index=False), store / 'names.parquet')
 
 
-def build_flags(store):
+def build_flags(store, after=None):
     files = sorted((store / 'daily').glob('*.parquet'))
     rules_hash = hashlib.sha256(Path(__file__).with_name('rules.py').read_bytes() + b'ipo-age-v2').hexdigest()
     manifest_path = store / 'flags_manifest.json'
@@ -241,6 +241,8 @@ def build_flags(store):
     if not dirty:
         LOG.info('flags and sentiment unchanged; skip')
         return
+    if after is not None and old.get('rules_hash') != rules_hash:
+        raise ValueError('逐日追加要求已有 flags 使用当前规则')
     first_dirty = min(dirty)
     codes = sorted({code for path in files for code in pq.read_table(path, columns=['code'])['code'].unique().to_pylist()})
     index = {code: position for position, code in enumerate(codes)}
@@ -251,7 +253,19 @@ def build_flags(store):
     day_number = 0
     sentiments = []
     anomalies = 0
-    if first_dirty:
+    if after is not None:
+        first_dirty = next(position for position, path in enumerate(files) if int(path.stem) >= after.year)
+        state = pq.read_table(store / 'flag_state' / f'{after.year}.parquet').to_pandas()
+        positions = np.array([index[code] for code in state.code])
+        previous_board[positions] = state.previous_board
+        previous_close[positions] = state.previous_close
+        previous_day[positions] = state.previous_day
+        evidence[positions] = state.evidence
+        day_number = int(state.day_number.iloc[0])
+        sentiments = pq.read_table(store / 'sentiment.parquet').to_pylist()
+        if max(row['date'] for row in sentiments) != after or len(sentiments) != day_number:
+            raise ValueError('flag_state 与 sentiment 的增量起点不一致')
+    elif first_dirty:
         state_path = store / 'flag_state' / files[first_dirty - 1].name
         if state_path.exists():
             state = pq.read_table(state_path).to_pandas()
@@ -274,6 +288,16 @@ def build_flags(store):
             frame.loc[missing_ipo_rows, 'listing_date'] = observed_first[missing_ipo_rows].dt.date
             frame.loc[missing_ipo_rows, 'listing_age'] = (frame.groupby('code').cumcount() + 1)[missing_ipo_rows]
         day_flags = []
+        if after is not None:
+            frame = frame.loc[frame.date > after]
+            if frame.empty:
+                continue
+            previous_flags = store / 'daily_flags' / path.name
+            if previous_flags.exists():
+                history = pq.read_table(previous_flags)
+                if ac.max(history['date']).as_py() > after:
+                    raise ValueError('daily_flags 已包含增量日期')
+                day_flags.append(history)
         for stamp, group in frame.groupby('date', sort=True):
             day = stamp.date() if hasattr(stamp, 'date') else stamp
             positions = np.array([index[code] for code in group.code])
