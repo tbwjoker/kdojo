@@ -33,6 +33,11 @@ import type {
   SentimentDay,
   SentimentOverviewBucket,
   SentimentPhase,
+  SentimentQuizAdded,
+  SentimentQuizInput,
+  SentimentQuizQuestion,
+  SentimentQuizRecord,
+  SentimentQuizStats,
   Settings,
   SettingsPatch,
   SymbolItem,
@@ -135,6 +140,26 @@ export const backend = {
   getSentiment(start: string, end: string): Promise<SentimentDay[]> {
     if (!isTauriEnv()) return mockApi.getSentiment(start, end);
     return tauriInvoke<SentimentDay[]>('get_sentiment', { start, end });
+  },
+
+  sentimentQuizRandom(): Promise<SentimentQuizQuestion> {
+    if (!isTauriEnv()) return mockApi.sentimentQuizRandom();
+    return tauriInvoke<SentimentQuizQuestion>('sentiment_quiz_random');
+  },
+
+  sentimentQuizAdd(input: SentimentQuizInput): Promise<SentimentQuizAdded> {
+    if (!isTauriEnv()) return mockApi.sentimentQuizAdd(input);
+    return tauriInvoke<SentimentQuizAdded>('sentiment_quiz_add', input);
+  },
+
+  sentimentQuizList(limit?: number): Promise<SentimentQuizRecord[]> {
+    if (!isTauriEnv()) return mockApi.sentimentQuizList(limit);
+    return tauriInvoke<SentimentQuizRecord[]>('sentiment_quiz_list', compactArgs({ limit }));
+  },
+
+  sentimentQuizStats(): Promise<SentimentQuizStats> {
+    if (!isTauriEnv()) return mockApi.sentimentQuizStats();
+    return tauriInvoke<SentimentQuizStats>('sentiment_quiz_stats');
   },
 
   getSentimentOverview(bucket: OverviewBucket): Promise<SentimentOverviewBucket[]> {

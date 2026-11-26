@@ -14,6 +14,7 @@ pub struct Backend {
     load_error: Option<String>,
     pub(crate) news_quizzes: std::collections::HashMap<String, crate::extras::PendingNewsQuiz>,
     pub(crate) coach_keys: Box<dyn crate::coach::CoachKeyStore>,
+    pub(crate) sentiment_quiz: Option<crate::sentiment_quiz::PendingSentimentQuiz>,
 }
 
 impl Backend {
@@ -32,6 +33,7 @@ impl Backend {
             load_error: None,
             news_quizzes: std::collections::HashMap::new(),
             coach_keys,
+            sentiment_quiz: None,
         };
         if let Some(directory) = backend.local.settings()?.data_dir {
             match Engine::open(Path::new(&directory)) {
@@ -111,6 +113,7 @@ impl Backend {
         if let Some(engine) = replacement {
             self.engine = engine;
             self.load_error = None;
+            self.sentiment_quiz = None;
             self.news_quizzes.clear();
         }
         Ok(settings)

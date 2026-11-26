@@ -37,6 +37,13 @@ import type {
   SentimentDay,
   SentimentOverviewBucket,
   SentimentPhase,
+  SentimentQuizAdded,
+  SentimentQuizInput,
+  SentimentQuizQuestion,
+  SentimentQuizRecord,
+  SentimentQuizOutcome,
+  SentimentQuizMetrics,
+  SentimentQuizStats,
   Settings,
   SettingsPatch,
   StatBucket,
@@ -1644,7 +1651,149 @@ function findFirstSurge5Time(
   return null;
 }
 
+const LS_SENTIMENT_QUIZ = 'kdojo_mock_sentiment_quiz_v1';
+type StoredSentimentQuiz = Omit<SentimentQuizRecord, 'outcome'>;
+let pendingSentimentQuiz: { quizId: string; date: string; saved?: StoredSentimentQuiz } | null = null;
+
+function saveSentimentQuiz(rows: StoredSentimentQuiz[]): void {
+  try {
+    window.localStorage.setItem(LS_SENTIMENT_QUIZ, JSON.stringify(rows));
+  } catch {
+    throw new Error('保存情绪判断失败，请检查浏览器存储空间后重试');
+  }
+}
+
+function sentimentOutcome(date: string, forecast: string): SentimentQuizOutcome | null {
+  const series = getStore().sentimentList;
+  const index = series.findIndex((row) => row.date === date);
+  if (index < 0 || index + 5 >= series.length) return null;
+  const future = series.slice(index + 1, index + 6);
+  const l0 = series[index].nLimitUp;
+  const l5 = future.reduce((sum, row) => sum + row.nLimitUp, 0) / 5;
+  const actual = l5 > l0 ? 'up' : 'down';
+  const premiums = future.flatMap((row) => row.ydayLimitupRet == null ? [] : [row.ydayLimitupRet]);
+  return {
+    horizon: 5, l0, l5, actual, correct: actual === forecast,
+    premium5: premiums.length ? premiums.reduce((sum, value) => sum + value, 0) / premiums.length : null,
+    maxBoard5: Math.max(...future.map((row) => row.maxBoard)),
+    limitDown5: future.reduce((sum, row) => sum + row.nLimitDown, 0) / 5,
+    rule: '未来5日涨停家数均值 > T0 涨停家数 为升温',
+  };
+}
+
+function sentimentQuizStorage(): StoredSentimentQuiz[] {
+  const stored = readLS<StoredSentimentQuiz[] | null>(LS_SENTIMENT_QUIZ, null);
+  if (stored) return stored;
+  const series = getStore().sentimentList;
+  const phases: SentimentPhase[] = ['ice', 'repair', 'climax', 'ebb'];
+  const rows = Array.from({ length: 36 }, (_, index): StoredSentimentQuiz => {
+    const day = series[Math.max(19, series.length - 220 + index * 5)];
+    const actual = sentimentOutcome(day.date, 'up')!.actual;
+    const forecast = index % 3 === 0 ? (actual === 'up' ? 'down' : 'up') : actual;
+    const phase = day.nLimitUp < 30 ? 'ice' : day.nLimitUp > 70 ? 'climax' : phases[index % 4];
+    return {
+      id: index + 1, date: day.date, phase, forecast,
+      note: `涨停 ${day.nLimitUp} 家，连板高度 ${day.maxBoard}，结合溢价判断后续情绪`,
+      createdAt: `${series[series.length - 40 + index].date}T08:00:00.000Z`,
+    };
+  });
+  saveSentimentQuiz(rows);
+  return rows;
+}
+
+function sentimentMetrics(rows: SentimentQuizRecord[]): SentimentQuizMetrics {
+  const outcomes = rows.flatMap((row) => row.outcome ? [row.outcome] : []);
+  const evaluated = outcomes.length;
+  const correct = outcomes.filter((outcome) => outcome.correct).length;
+  if (!evaluated) return {
+    evaluated, correct, accuracy: null, ciLow: null, ciHigh: null,
+    baselineUp: null, baselineDown: null, baseline: null, edge: null, verdict: 'insufficient',
+  };
+  const accuracy = correct / evaluated;
+  const [ciLow, ciHigh] = wilson95(correct, evaluated);
+  const baselineUp = outcomes.filter((outcome) => outcome.actual === 'up').length / evaluated;
+  const baselineDown = 1 - baselineUp;
+  const baseline = Math.max(baselineUp, baselineDown);
+  return {
+    evaluated, correct, accuracy, ciLow, ciHigh, baselineUp, baselineDown, baseline,
+    edge: accuracy - baseline,
+    verdict: evaluated < 30 ? 'insufficient' : ciLow > baseline ? 'better' : ciHigh < baseline ? 'worse' : 'unclear',
+  };
+}
+
 export const mockApi = {
+  async sentimentQuizRandom(): Promise<SentimentQuizQuestion> {
+    const series = getStore().sentimentList;
+    if (series.length < 25) throw new Error('需要至少 25 个交易日的历史情绪数据（含未来 5 日）');
+    let index = 19 + Math.floor(Math.random() * (series.length - 24));
+    if (series.length > 25 && series[index].date === pendingSentimentQuiz?.date) {
+      index = index + 1 < series.length - 5 ? index + 1 : 19;
+    }
+    const quizId = crypto.randomUUID();
+    pendingSentimentQuiz = { quizId, date: series[index].date };
+    return {
+      quizId,
+      history: series.slice(index - 19, index + 1).map(({ nLimitUp, brokenRate, maxBoard, ydayLimitupRet }) => ({ nLimitUp, brokenRate, maxBoard, ydayLimitupRet })),
+    };
+  },
+
+  async sentimentQuizAdd(input: SentimentQuizInput): Promise<SentimentQuizAdded> {
+    if (!['ice', 'repair', 'climax', 'ebb'].includes(input.phase)) throw new Error('情绪阶段无效');
+    if (!['up', 'down'].includes(input.forecast)) throw new Error('预判应为 up 或 down');
+    if (Boolean(input.date) === Boolean(input.quizId)) throw new Error('date 与 quizId 必须且只能提供一个');
+    const pending = input.quizId ? pendingSentimentQuiz : null;
+    if (input.quizId && pending?.quizId !== input.quizId) throw new Error('题目已失效，请重新抽题');
+    const date = input.date ?? pending!.date;
+    const series = getStore().sentimentList;
+    const index = series.findIndex((row) => row.date === date);
+    if (index < 0) throw new Error('该日期没有情绪数据');
+    const saved = pending?.saved;
+    if (saved && (saved.phase !== input.phase || saved.forecast !== input.forecast || saved.note !== input.note)) {
+      throw new Error('本题已保存，不能修改揭晓前的判断');
+    }
+    const rows = sentimentQuizStorage();
+    const record: StoredSentimentQuiz = saved ?? {
+      id: Math.max(0, ...rows.map((row) => row.id)) + 1,
+      date, phase: input.phase, forecast: input.forecast, note: input.note, createdAt: new Date().toISOString(),
+    };
+    if (!saved) saveSentimentQuiz([...rows, record]);
+    if (pending) pending.saved = record;
+    const start = Math.max(0, index - 20);
+    return {
+      ...record, outcome: sentimentOutcome(date, record.forecast),
+      ...(pending ? { reveal: { windowData: series.slice(start, index + 21), anchorIndex: index - start } } : {}),
+    };
+  },
+
+  async sentimentQuizList(limit?: number): Promise<SentimentQuizRecord[]> {
+    if (limit != null && (!Number.isInteger(limit) || limit < 0 || limit > 10000)) throw new Error('limit 应为 0..10000');
+    return sentimentQuizStorage().slice().sort((left, right) => right.id - left.id).slice(0, limit)
+      .map((record) => ({ ...record, outcome: sentimentOutcome(record.date, record.forecast) }));
+  },
+
+  async sentimentQuizStats(): Promise<SentimentQuizStats> {
+    const rows = await this.sentimentQuizList();
+    const average = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+    const forecastGroup = (forecast: string) => {
+      const group = rows.filter((row) => row.forecast === forecast);
+      return { count: group.length, ...sentimentMetrics(group) };
+    };
+    return {
+      total: rows.length, ...sentimentMetrics(rows),
+      byForecast: { up: forecastGroup('up'), down: forecastGroup('down') },
+      byPhase: [...new Set(rows.map((row) => row.phase))].sort().map((phase) => {
+        const group = rows.filter((row) => row.phase === phase);
+        const outcomes = group.flatMap((row) => row.outcome ? [row.outcome] : []);
+        const metrics = sentimentMetrics(group);
+        return {
+          phase, count: group.length, evaluated: metrics.evaluated, upRate: metrics.baselineUp,
+          avgL5vsL0Pct: average(outcomes.filter((outcome) => outcome.l0 > 0).map((outcome) => (outcome.l5 / outcome.l0 - 1) * 100)),
+          avgPremium5: average(outcomes.flatMap((outcome) => outcome.premium5 == null ? [] : [outcome.premium5])),
+          forecastAccuracy: metrics.accuracy,
+        };
+      }),
+    };
+  },
   async getSettings(): Promise<Settings> {
     return getInitialSettings();
   },

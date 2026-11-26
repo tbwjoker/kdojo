@@ -13,6 +13,72 @@ export type StatVerdict = 'insufficient' | 'better' | 'worse' | 'unclear';
 export type JournalMode = 'daily' | 'minute' | 'free' | 'news';
 export type JournalAction = 'buy' | 'sell' | 'hold' | 'flat';
 export type SentimentPhase = 'ice' | 'repair' | 'climax' | 'ebb';
+
+export type SentimentForecast = 'up' | 'down';
+
+export type SentimentQuizInput = {
+  phase: SentimentPhase;
+  forecast: SentimentForecast;
+  note: string;
+} & ({ date: string; quizId?: never } | { quizId: string; date?: never });
+
+export interface SentimentQuizOutcome {
+  horizon: 5;
+  l0: number;
+  l5: number;
+  actual: SentimentForecast;
+  correct: boolean;
+  premium5: number | null;
+  maxBoard5: number;
+  limitDown5: number;
+  rule: string;
+}
+
+export interface SentimentQuizRecord {
+  id: number;
+  date: string;
+  phase: SentimentPhase;
+  forecast: SentimentForecast;
+  note: string;
+  createdAt: string;
+  outcome: SentimentQuizOutcome | null;
+}
+
+export interface SentimentQuizAdded extends SentimentQuizRecord {
+  reveal?: { windowData: SentimentDay[]; anchorIndex: number };
+}
+
+export interface SentimentQuizQuestion {
+  quizId: string;
+  history: Pick<SentimentDay, 'nLimitUp' | 'brokenRate' | 'maxBoard' | 'ydayLimitupRet'>[];
+}
+
+export interface SentimentQuizMetrics {
+  evaluated: number;
+  correct: number;
+  accuracy: number | null;
+  ciLow: number | null;
+  ciHigh: number | null;
+  baselineUp: number | null;
+  baselineDown: number | null;
+  baseline: number | null;
+  edge: number | null;
+  verdict: StatVerdict;
+}
+
+export interface SentimentQuizStats extends SentimentQuizMetrics {
+  total: number;
+  byPhase: {
+    phase: SentimentPhase;
+    count: number;
+    evaluated: number;
+    upRate: number | null;
+    avgL5vsL0Pct: number | null;
+    avgPremium5: number | null;
+    forecastAccuracy: number | null;
+  }[];
+  byForecast: Record<SentimentForecast, SentimentQuizMetrics & { count: number }>;
+}
 export type StockRole = 'leader' | 'follower' | 'laggard' | 'unknown';
 export type OverviewBucket = 'week' | 'month';
 export type NewsQuizKind = 'surge' | 'plunge' | 'any';

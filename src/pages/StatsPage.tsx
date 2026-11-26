@@ -31,6 +31,7 @@ import type {
   JournalStats,
   MistakeEntry,
   SentimentPhase,
+  SentimentQuizStats,
   StatBucket,
   StatVerdict,
   StockRole,
@@ -123,6 +124,67 @@ function VerdictIcon({ verdict, size = 14 }: { verdict: StatVerdict; size?: numb
   if (verdict === 'worse') return <AlertCircle size={size} strokeWidth={2} />;
   if (verdict === 'unclear') return <HelpCircle size={size} strokeWidth={2} />;
   return <Clock size={size} strokeWidth={2} />;
+}
+
+function SentimentJudgments({ stats, error }: { stats: SentimentQuizStats | null; error: string }) {
+  if (error) return <section class="stat-card"><h3>情绪判断</h3><div class="text-down" role="alert">{error}</div></section>;
+  if (!stats) return <section class="stat-card"><h3>情绪判断</h3><div class="text-muted">正在读取情绪练习统计…</div></section>;
+  const bucket: StatBucket = { ...stats, count: stats.total };
+  const sentences: Record<StatVerdict, string> = {
+    insufficient: `样本不足：目前已评估 ${stats.evaluated} 题，至少积累 30 题再判断是否优于同批基准。`,
+    better: '95% 区间下限高于同批基准，当前 5 日预判正确率显著优于基准。',
+    worse: '95% 区间上限低于同批基准，当前 5 日预判正确率显著低于基准，建议回看判断依据。',
+    unclear: '95% 区间覆盖同批基准，目前尚不能确定预判是否优于基准。',
+  };
+  return (
+    <section class={`true-skill-card tone-${stats.verdict}`} data-testid="sentiment-judgments">
+      <div class="true-skill-header">
+        <h3 class="true-skill-title">情绪判断</h3>
+        <span class={`badge ${verdictBadgeClass(stats.verdict)}`}>{VERDICT_LABELS[stats.verdict]}</span>
+      </div>
+      <p class={stats.evaluated < 30 ? 'text-muted' : 'text-secondary'}>{sentences[stats.verdict]}</p>
+      <div class="true-skill-metrics num">
+        <div class="true-skill-metric">
+          <div class="metric-lbl">5 日预判正确率 ± 区间</div>
+          <div class={`metric-val ${stats.evaluated < 30 ? 'text-muted' : ''}`}>
+            {formatRatioPct(stats.accuracy)} <small>± {formatCiHalfWidth(stats.ciLow, stats.ciHigh)}</small>
+          </div>
+          <div class="metric-sub text-muted">95% Wilson 区间 {formatCiRange(stats.ciLow, stats.ciHigh)} · 已评估 {stats.evaluated} / {stats.total} 题</div>
+        </div>
+        <div class="true-skill-metric">
+          <div class="metric-lbl">同批基准</div>
+          <div class="metric-val">{formatRatioPct(stats.baseline)}</div>
+          <div class="metric-sub text-muted">全猜升温 {formatRatioPct(stats.baselineUp)} / 全猜降温 {formatRatioPct(stats.baselineDown)}，取较高值</div>
+        </div>
+        <div class="true-skill-metric">
+          <div class="metric-lbl">超出基准 (Edge)</div>
+          <div class={`metric-val ${stats.evaluated < 30 ? 'text-muted' : ''}`}>{formatEdgeRatioPct(stats.edge)}</div>
+          <div class="metric-sub text-muted">预判正确率 − 同批基准</div>
+        </div>
+      </div>
+      <ConfidenceIntervalGauge bucket={bucket} />
+      <h4>按你选的阶段</h4>
+      <div class="training-table-wrap">
+        <table class="data-table">
+          <thead><tr><th>阶段</th><th>次数</th><th>事后升温占比</th><th>L5 相对 L0 平均变化</th><th>预判正确率</th></tr></thead>
+          <tbody>
+            {stats.byPhase.map((group) => (
+              <tr key={group.phase} class={group.evaluated < 30 ? 'text-muted' : ''}>
+                <td>{PHASE_LABELS[group.phase]}</td>
+                <td>{group.count}（已评估 {group.evaluated}）{group.evaluated < 30 ? ' · 样本不足' : ''}</td>
+                <td>{formatRatioPct(group.upRate)}</td>
+                <td>{formatPct(group.avgL5vsL0Pct)}</td>
+                <td>{formatRatioPct(group.forecastAccuracy)}</td>
+              </tr>
+            ))}
+            {!stats.byPhase.length && <tr><td colSpan={5}>暂无历史情绪练习，去训练页保存第一题判断。</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <p class="text-muted">阶段是你的主观标签，这张表看的是“你判成某阶段的那些天，之后实际怎么走”。</p>
+      <div class="text-muted" style={{ fontSize: '11px' }}>未来 5 日涨停家数均值高于 T0 算升温，否则算降温。未评估记录不参与正确率和基准；T0 涨停为 0 时不计相对变化均值。同日多次练习分别计数，重复日期可能使样本相关。</div>
+    </section>
+  );
 }
 
 function ConfidenceIntervalGauge({ bucket }: { bucket: StatBucket }) {
@@ -328,6 +390,19 @@ export function StatsPage({
   const [modeFilter, setModeFilter] = useState<'all' | JournalMode>('all');
   const [actionFilter, setActionFilter] = useState<'all' | JournalAction>('all');
   const [keyword, setKeyword] = useState('');
+  const [sentimentStats, setSentimentStats] = useState<SentimentQuizStats | null>(null);
+  const [sentimentError, setSentimentError] = useState('');
+  const [sentimentRefresh, setSentimentRefresh] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    backend.sentimentQuizStats().then((result) => {
+      if (alive) { setSentimentStats(result); setSentimentError(''); }
+    }).catch((error) => {
+      if (alive) setSentimentError(error instanceof Error ? error.message : '情绪判断统计加载失败');
+    });
+    return () => { alive = false; };
+  }, [stats, sentimentRefresh]);
 
   // Fetch mode-scoped stats for calibration curve (default 'daily' to avoid mixing with news)
   useEffect(() => {
@@ -482,6 +557,7 @@ export function StatsPage({
             disabled={loading || coachHistoryLoading}
             onClick={() => {
               onRefresh();
+              setSentimentRefresh((current) => current + 1);
               if (subTab === 'coach') void loadCoachHistory();
             }}
           >
@@ -613,6 +689,8 @@ export function StatsPage({
 
               {comprehensive && <ConfidenceIntervalGauge bucket={comprehensive} />}
             </section>
+
+            <SentimentJudgments stats={sentimentStats} error={sentimentError} />
 
             {/* SECONDARY ROW: 专项训练 + 全量概览 */}
             <div class="assessment-secondary-grid">

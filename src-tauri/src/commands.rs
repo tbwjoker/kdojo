@@ -360,6 +360,49 @@ pub async fn phase_checkins(
 }
 
 #[tauri::command]
+pub async fn sentiment_quiz_random(
+    state: State<'_, AppState>,
+) -> Result<crate::sentiment_quiz::SentimentQuizQuestion> {
+    execute(state, |backend| backend.sentiment_quiz_random()).await
+}
+
+#[tauri::command]
+pub async fn sentiment_quiz_add(
+    state: State<'_, AppState>,
+    date: Option<String>,
+    quiz_id: Option<String>,
+    phase: String,
+    forecast: String,
+    note: String,
+) -> Result<crate::sentiment_quiz::SentimentQuizAdded> {
+    execute(state, move |backend| {
+        backend.sentiment_quiz_add(
+            date.as_deref(),
+            quiz_id.as_deref(),
+            &phase,
+            &forecast,
+            &note,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sentiment_quiz_list(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::sentiment_quiz::SentimentQuizRecord>> {
+    execute(state, move |backend| backend.sentiment_quiz_list(limit)).await
+}
+
+#[tauri::command]
+pub async fn sentiment_quiz_stats(
+    state: State<'_, AppState>,
+) -> Result<crate::sentiment_quiz::SentimentQuizStats> {
+    execute(state, |backend| backend.sentiment_quiz_stats()).await
+}
+
+#[tauri::command]
 pub async fn journal_delete(state: State<'_, AppState>, id: i64) -> Result<Value> {
     execute(state, move |backend| backend.journal_delete(id)).await
 }

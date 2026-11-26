@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Marked } from 'marked';
 import {
   AlertTriangle,
@@ -33,6 +33,10 @@ import type {
   QuizPool,
   SentimentDay,
   SentimentPhase,
+  SentimentForecast,
+  SentimentQuizAdded,
+  SentimentQuizQuestion,
+  SentimentQuizStats,
   StatBucket,
   StockRole,
   ThemeMode,
@@ -169,11 +173,12 @@ interface RecommendedLeader {
 }
 
 interface PracticeState {
-  targetIdx: number;
-  targetDate: string;
+  question: SentimentQuizQuestion;
   pickedPhase: SentimentPhase | null;
+  forecast: SentimentForecast | null;
   thought: string;
   revealed: boolean;
+  result: SentimentQuizAdded | null;
 }
 
 export type TrainingStageKey = 1 | 2 | 'news' | 3 | 4;
@@ -298,6 +303,9 @@ export function TrainingPage({
 
   // Sentiment & checkins (Stage 1 & Stage 2 leader discovery)
   const [sentimentSeries, setSentimentSeries] = useState<SentimentDay[]>([]);
+  const [latestSentiment, setLatestSentiment] = useState<SentimentDay | null>(null);
+  const [cursorSentiment, setCursorSentiment] = useState<SentimentDay | null>(null);
+  const [tradingDaysList, setTradingDaysList] = useState<string[]>([]);
   const [checkins, setCheckins] = useState<PhaseCheckin[]>([]);
   const [useCursorDate, setUseCursorDate] = useState(false);
   const [checkinPhase, setCheckinPhase] = useState<SentimentPhase>('repair');
@@ -307,6 +315,11 @@ export function TrainingPage({
 
   // Stage 1 Historical Practice
   const [practice, setPractice] = useState<PracticeState | null>(null);
+  const [practiceBusy, setPracticeBusy] = useState(false);
+  const practiceLock = useRef(false);
+  const [practiceError, setPracticeError] = useState('');
+  const [sentimentStats, setSentimentStats] = useState<SentimentQuizStats | null>(null);
+  const [sentimentStatsError, setSentimentStatsError] = useState('');
 
   // Stage 2 Recommended Leaders
   const [leaders, setLeaders] = useState<RecommendedLeader[]>([]);
@@ -342,24 +355,85 @@ export function TrainingPage({
     setStage4Stats(st4);
   }, []);
 
-  // Pick a random historical day with >= 20 trading days before AND after
-  const pickRandomPractice = useCallback((series: SentimentDay[], excludeIdx?: number) => {
-    if (series.length < 45) return;
-    const minIdx = 22;
-    const maxIdx = series.length - 23;
-    if (maxIdx <= minIdx) return;
-    let idx = minIdx + Math.floor(Math.random() * (maxIdx - minIdx + 1));
-    if (excludeIdx !== undefined && idx === excludeIdx && maxIdx > minIdx) {
-      idx = idx + 1 <= maxIdx ? idx + 1 : minIdx;
+  const pickRandomPractice = useCallback(async () => {
+    if (practiceLock.current) return;
+    practiceLock.current = true;
+    setPracticeBusy(true);
+    setPracticeError('');
+    try {
+      const question = await backend.sentimentQuizRandom();
+      setPractice({ question, pickedPhase: null, forecast: null, thought: '', revealed: false, result: null });
+    } catch (error) {
+      setPracticeError(error instanceof Error ? error.message : '抽题失败');
+    } finally {
+      practiceLock.current = false;
+      setPracticeBusy(false);
     }
-    setPractice({
-      targetIdx: idx,
-      targetDate: series[idx].date,
-      pickedPhase: null,
-      thought: '',
-      revealed: false,
-    });
   }, []);
+
+  const refreshSentimentStats = useCallback(async () => {
+    try {
+      setSentimentStats(await backend.sentimentQuizStats());
+      setSentimentStatsError('');
+    } catch (error) {
+      setSentimentStatsError(error instanceof Error ? error.message : '情绪练习统计加载失败');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (meta && activeStage === 1) void pickRandomPractice();
+  }, [meta, activeStage, pickRandomPractice]);
+
+  useEffect(() => {
+    if (!meta || activeStage !== 2) {
+      setSentimentSeries([]);
+      setLeadersLoading(false);
+      return;
+    }
+    let alive = true;
+    const end = meta.dailyRange[1];
+    const start = shiftCalendarDays(end, -1100);
+    setLeadersLoading(true);
+    backend.getSentiment(start > meta.dailyRange[0] ? start : meta.dailyRange[0], end)
+      .then((rows) => { if (alive) setSentimentSeries(rows); })
+      .catch(() => { if (alive) setSentimentSeries([]); })
+      .finally(() => { if (alive) setLeadersLoading(false); });
+    return () => { alive = false; };
+  }, [meta, activeStage]);
+
+  useEffect(() => {
+    setCursorSentiment(null);
+    if (!isReplayActive || !cursorDate) return;
+    let alive = true;
+    backend.getSentiment(cursorDate, cursorDate)
+      .then((rows) => { if (alive) setCursorSentiment(rows[0] ?? null); })
+      .catch(() => { if (alive) setCursorSentiment(null); });
+    return () => { alive = false; };
+  }, [isReplayActive, cursorDate, meta]);
+
+  useEffect(() => {
+    void refreshSentimentStats();
+  }, [meta, refreshSentimentStats]);
+
+  const submitPractice = async () => {
+    if (!practice?.pickedPhase || !practice.forecast || practice.revealed || practiceLock.current) return;
+    practiceLock.current = true;
+    setPracticeBusy(true);
+    setPracticeError('');
+    try {
+      const result = await backend.sentimentQuizAdd({
+        quizId: practice.question.quizId, phase: practice.pickedPhase,
+        forecast: practice.forecast, note: practice.thought.trim(),
+      });
+      setPractice({ ...practice, revealed: true, result });
+      await refreshSentimentStats();
+    } catch (error) {
+      setPracticeError(error instanceof Error ? error.message : '保存判断失败，请重试');
+    } finally {
+      practiceLock.current = false;
+      setPracticeBusy(false);
+    }
+  };
 
   // Load initial data
   useEffect(() => {
@@ -368,32 +442,30 @@ export function TrainingPage({
     setLoading(true);
 
     const endDate = meta.dailyRange[1];
-    // Load up to ~3 years of sentiment for fast Stage 1 check-in + historical practice + Stage 2 peak scanning
     const approx3YStart = shiftCalendarDays(endDate, -1100);
     const startDate = approx3YStart > meta.dailyRange[0] ? approx3YStart : meta.dailyRange[0];
 
     Promise.all([
       backend.trainingGet().catch(() => ({} as TrainingData)),
-      backend.getSentiment(startDate, endDate).catch(() => [] as SentimentDay[]),
+      backend.getSentiment(endDate, endDate).catch(() => [] as SentimentDay[]),
       backend.phaseCheckins().catch(() => [] as PhaseCheckin[]),
       backend.journalStats().catch(() => null),
       backend.journalStats({ mode: 'daily', pool: 'limitup' }).catch(() => null),
       backend.journalStats({ mode: 'minute' }).catch(() => null),
+      backend.getTradingDays(startDate, endDate).catch(() => [] as string[]),
     ])
-      .then(([td, sent, chk, stAll, st3, st4]) => {
+      .then(([td, sent, chk, stAll, st3, st4, days]) => {
         if (!alive) return;
         setTrainingData(td);
         if (!focusStage && td.activeStage && [1, 2, 3, 4].includes(td.activeStage)) {
           setActiveStage(td.activeStage);
         }
-        setSentimentSeries(sent);
+        setLatestSentiment(sent[0] ?? null);
+        setTradingDaysList(days);
         setCheckins(chk);
         setAllStats(stAll);
         setStage3Stats(st3);
         setStage4Stats(st4);
-        if (sent.length >= 45) {
-          pickRandomPractice(sent);
-        }
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -402,7 +474,7 @@ export function TrainingPage({
     return () => {
       alive = false;
     };
-  }, [meta, pickRandomPractice]);
+  }, [meta]);
 
   // Re-fetch stats whenever journalEntries updates (e.g. after returning from blind test / manual journal)
   useEffect(() => {
@@ -412,7 +484,7 @@ export function TrainingPage({
 
   // Discover recommended historical leaders from getLadder on high maxBoard days
   useEffect(() => {
-    if (sentimentSeries.length === 0) return;
+    if (activeStage !== 2 || sentimentSeries.length === 0) return;
     let alive = true;
     setLeadersLoading(true);
 
@@ -479,14 +551,9 @@ export function TrainingPage({
     return () => {
       alive = false;
     };
-  }, [sentimentSeries, asOf]);
+  }, [sentimentSeries, asOf, activeStage]);
 
   // ========== Stage 1 Computed Values ==========
-  const latestSentiment = sentimentSeries.length > 0 ? sentimentSeries[sentimentSeries.length - 1] : null;
-  const cursorSentiment = useMemo(
-    () => (cursorDate ? sentimentSeries.find((d) => d.date === cursorDate) ?? null : null),
-    [sentimentSeries, cursorDate]
-  );
   const canSwitchCursorDate = Boolean(isReplayActive && cursorSentiment && latestSentiment && cursorSentiment.date !== latestSentiment.date);
   const activeCheckinDay = (useCursorDate && cursorSentiment ? cursorSentiment : latestSentiment);
 
@@ -505,7 +572,6 @@ export function TrainingPage({
     }
   }, [existingTodayCheckin?.date, existingTodayCheckin?.phase, existingTodayCheckin?.note]);
 
-  const tradingDaysList = useMemo(() => sentimentSeries.map((d) => d.date), [sentimentSeries]);
   const checkinStreak = useMemo(
     () => computeStreak(checkins, tradingDaysList),
     [checkins, tradingDaysList]
@@ -772,21 +838,9 @@ export function TrainingPage({
     [journalEntries]
   );
 
-  // Stage 1 practice window data
-  const practicePre20 = useMemo(() => {
-    if (!practice || sentimentSeries.length === 0) return [];
-    const s = Math.max(0, practice.targetIdx - 19);
-    return sentimentSeries.slice(s, practice.targetIdx + 1);
-  }, [practice, sentimentSeries]);
-
-  const practiceRevealWindow = useMemo(() => {
-    if (!practice || sentimentSeries.length === 0) return { data: [] as SentimentDay[], anchorIdx: 0 };
-    const s = Math.max(0, practice.targetIdx - 20);
-    const e = Math.min(sentimentSeries.length, practice.targetIdx + 21);
-    return { data: sentimentSeries.slice(s, e), anchorIdx: practice.targetIdx - s };
-  }, [practice, sentimentSeries]);
-
-  const practiceTargetDay = practice ? sentimentSeries[practice.targetIdx] ?? null : null;
+  const practicePre20 = practice?.question.history ?? [];
+  const practiceTargetDay = practicePre20[practicePre20.length - 1] ?? null;
+  const practiceOutcome = practice?.result?.outcome;
 
   return (
     <div class="full-page">
@@ -817,7 +871,7 @@ export function TrainingPage({
           <button
             type="button"
             class="btn btn-sm"
-            onClick={() => void refreshStatsAndCheckins()}
+            onClick={async () => { await refreshStatsAndCheckins(); await refreshSentimentStats(); }}
           >
             <RefreshCw size={12} strokeWidth={1.8} />
             刷新进度
@@ -1114,27 +1168,34 @@ export function TrainingPage({
                 <div class="stat-card training-card" data-testid="stage1-practice-card">
                   <div class="training-card-head">
                     <div>
-                      <h4>历史盲测练习（自查不判对错）</h4>
+                      <h4>历史盲测练习（阶段自评 + 5 日预判）</h4>
                       <div class="text-muted" style={{ fontSize: '11px' }}>
-                        隐藏真实日期，仅看近 20 日四项指标走势判断阶段，随后展示前后 20 天演变
+                        隐藏日期，看近 20 日四项指标；阶段不判对错，预判保存后揭晓前后最多 20 天走势
                       </div>
                     </div>
                     <button
                       type="button"
                       class="btn btn-sm"
                       data-testid="practice-random-btn"
-                      onClick={() => pickRandomPractice(sentimentSeries, practice?.targetIdx)}
+                      disabled={practiceBusy}
+                      onClick={() => void pickRandomPractice()}
                     >
                       <Dice5 size={13} strokeWidth={1.8} />
                       随机抽一天
                     </button>
                   </div>
 
+                  <div class="text-muted" style={{ fontSize: '11px' }} data-testid="sentiment-practice-progress">
+                    {sentimentStatsError || (sentimentStats
+                      ? `历史情绪练习 ${sentimentStats.total} 题，预判正确率 ${formatRatioPct(sentimentStats.accuracy)}（已评估 ${sentimentStats.evaluated} 题），不计入累计打卡 10 天`
+                      : '正在读取历史情绪练习统计…')}
+                  </div>
+                  {practiceError && <div class="text-down" role="alert">{practiceError}</div>}
                   {practice && practiceTargetDay ? (
                     <>
                       <div class="practice-date-bar">
                         <span class="badge badge-muted mono">
-                          日期：{practice.revealed ? practice.targetDate : '????-??-??（已隐藏）'}
+                          日期：{practice.result?.date ?? '????-??-??（已隐藏）'}
                         </span>
                         {practice.revealed && practice.pickedPhase && (
                           <span class={`badge ${phaseBadgeClass(practice.pickedPhase)}`}>
@@ -1146,7 +1207,7 @@ export function TrainingPage({
                             type="button"
                             class="btn btn-sm btn-active"
                             style={{ marginLeft: 'auto' }}
-                            onClick={() => onOpenSentimentDate(practice.targetDate)}
+                            onClick={() => practice.result && onOpenSentimentDate(practice.result.date)}
                           >
                             <Compass size={11} strokeWidth={1.9} />
                             在情绪周期页打开这天
@@ -1200,6 +1261,7 @@ export function TrainingPage({
                                 key={p}
                                 type="button"
                                 data-testid={`practice-phase-${p}`}
+                                disabled={practiceBusy}
                                 class={`phase-choice-btn phase-${p} ${practice.pickedPhase === p ? 'active' : ''}`}
                                 onClick={() => setPractice((cur) => (cur ? { ...cur, pickedPhase: p } : null))}
                               >
@@ -1208,6 +1270,25 @@ export function TrainingPage({
                               </button>
                             ))}
                           </div>
+                          <div class="kv-label">未来 5 个交易日情绪（必选）</div>
+                          <div class="seg-group">
+                            {(['up', 'down'] as const).map((forecast) => (
+                              <button
+                                key={forecast}
+                                type="button"
+                                class={`seg-btn ${practice.forecast === forecast ? 'active' : ''}`}
+                                data-testid={`practice-forecast-${forecast}`}
+                                aria-pressed={practice.forecast === forecast}
+                                disabled={practiceBusy}
+                                onClick={() => setPractice((current) => current ? { ...current, forecast } : null)}
+                              >
+                                {forecast === 'up' ? '升温' : '降温'}
+                              </button>
+                            ))}
+                          </div>
+                          <div class="text-muted" style={{ fontSize: '11px' }}>
+                            以未来 5 日涨停家数均值是否高于 T0 判定升温，相等算降温；阶段标签仅作自评。
+                          </div>
                           <div style={{ display: 'flex', gap: '8px' }}>
                             <input
                               type="text"
@@ -1215,6 +1296,7 @@ export function TrainingPage({
                               style={{ flex: 1 }}
                               placeholder="可选：写下你依据哪两个数做出判断..."
                               value={practice.thought}
+                              disabled={practiceBusy}
                               onInput={(e) =>
                                 setPractice((cur) =>
                                   cur ? { ...cur, thought: (e.target as HTMLInputElement).value } : null
@@ -1225,23 +1307,35 @@ export function TrainingPage({
                               type="button"
                               class="btn btn-primary"
                               data-testid="practice-reveal-btn"
-                              disabled={!practice.pickedPhase}
-                              onClick={() =>
-                                setPractice((cur) => (cur ? { ...cur, revealed: true } : null))
-                              }
+                              disabled={!practice.pickedPhase || !practice.forecast || practiceBusy}
+                              onClick={() => void submitPractice()}
                             >
                               <Eye size={13} strokeWidth={1.8} />
-                              查看前后 20 天走势
+                              {practiceBusy ? '正在保存…' : '保存判断并揭晓'}
                             </button>
                           </div>
                         </div>
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }} data-testid="practice-reveal-panel">
-                          <PracticeRevealChart
-                            windowData={practiceRevealWindow.data}
-                            anchorIndex={practiceRevealWindow.anchorIdx}
-                            theme={theme}
-                          />
+                          {practiceOutcome ? (
+                            <div class="kv-card" data-testid="practice-outcome">
+                              <div class={practiceOutcome.correct ? 'text-up' : 'text-down'}>
+                                你的预判：{practice.forecast === 'up' ? '升温' : '降温'} · {practiceOutcome.correct ? '正确' : '错误'}
+                                {' '}（实际{practiceOutcome.actual === 'up' ? '升温' : '降温'}）
+                              </div>
+                              <div>涨停家数 L0 → L5：{practiceOutcome.l0} → {practiceOutcome.l5.toFixed(1)} 家</div>
+                              <div class="text-muted">{practiceOutcome.rule}；相等算降温</div>
+                              <div>未来 5 日参考：昨日涨停溢价均值 {formatPct(practiceOutcome.premium5)} · 最高连板 {practiceOutcome.maxBoard5} 板 · 跌停均值 {practiceOutcome.limitDown5.toFixed(1)} 家</div>
+                              <div class="text-muted">三项参考不参与判定；阶段为主观标签，不判对错。判断已保存。</div>
+                            </div>
+                          ) : <div class="text-muted">判断已保存，未来数据不足 5 个交易日，暂未评估。</div>}
+                          {practice.result?.reveal && (
+                            <PracticeRevealChart
+                              windowData={practice.result.reveal.windowData}
+                              anchorIndex={practice.result.reveal.anchorIndex}
+                              theme={theme}
+                            />
+                          )}
                           {practice.thought && (
                             <div class="text-secondary" style={{ fontSize: '11.5px' }}>
                               你的依据：{practice.thought}
@@ -1254,7 +1348,8 @@ export function TrainingPage({
                             <button
                               type="button"
                               class="btn btn-sm btn-primary"
-                              onClick={() => pickRandomPractice(sentimentSeries, practice.targetIdx)}
+                              disabled={practiceBusy}
+                              onClick={() => void pickRandomPractice()}
                             >
                               <Dice5 size={12} strokeWidth={1.8} />
                               下一题
@@ -1265,7 +1360,7 @@ export function TrainingPage({
                     </>
                   ) : (
                     <div class="text-muted" style={{ padding: '20px 0', textAlign: 'center' }}>
-                      需要至少 45 个交易日的历史情绪数据才能开启历史练习
+                      {practiceBusy ? '正在抽题…' : '需要至少 25 个交易日的历史情绪数据（含未来 5 日）才能开启历史练习'}
                     </div>
                   )}
                 </div>

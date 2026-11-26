@@ -323,18 +323,7 @@ impl Counts {
             self.avg_signed_ret = Some(self.signed_sum / self.comparisons as f64);
             self.avg_bull_ret =
                 (self.bull_count > 0).then(|| self.bull_sum / self.bull_count as f64 - 0.2);
-            self.verdict = Some(
-                if self.evaluated < 30 {
-                    "insufficient"
-                } else if low > baseline {
-                    "better"
-                } else if high < baseline {
-                    "worse"
-                } else {
-                    "unclear"
-                }
-                .into(),
-            );
+            self.verdict = Some(stat_verdict(self.evaluated, low, high, baseline).into());
         } else {
             self.baseline_bull = None;
             self.baseline_bear = None;
@@ -347,7 +336,19 @@ impl Counts {
     }
 }
 
-fn wilson_interval(correct: usize, evaluated: usize) -> (f64, f64) {
+pub(crate) fn stat_verdict(evaluated: usize, low: f64, high: f64, baseline: f64) -> &'static str {
+    if evaluated < 30 {
+        "insufficient"
+    } else if low > baseline {
+        "better"
+    } else if high < baseline {
+        "worse"
+    } else {
+        "unclear"
+    }
+}
+
+pub(crate) fn wilson_interval(correct: usize, evaluated: usize) -> (f64, f64) {
     let samples = evaluated as f64;
     let accuracy = correct as f64 / samples;
     let squared_z = 1.959963984540054_f64.powi(2);

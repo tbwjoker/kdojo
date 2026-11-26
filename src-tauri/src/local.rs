@@ -1,5 +1,6 @@
 use crate::engine::{Result, data_error};
 use crate::model::{CoachHistory, PhaseCheckin, Review, Settings, StoredEntry};
+use crate::sentiment_quiz::SentimentQuizRecord;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::path::Path;
@@ -17,9 +18,10 @@ impl LocalDb {
             CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS drawings (code TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS phase_checkins (date TEXT PRIMARY KEY, phase TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sentiment_quiz (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, phase TEXT NOT NULL, forecast TEXT NOT NULL CHECK(forecast IN ('up','down')), note TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS mistake_reviews (entry_id INTEGER PRIMARY KEY REFERENCES journal(id) ON DELETE CASCADE, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS coach_reviews (cache_key TEXT PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL, markdown TEXT NOT NULL);
-            PRAGMA user_version=3;").map_err(data_error)?;
+            PRAGMA user_version=4;").map_err(data_error)?;
         Ok(Self { connection })
     }
 
@@ -111,6 +113,49 @@ impl LocalDb {
             params![date, phase, note, created],
         ).map_err(data_error)?;
         Ok(())
+    }
+
+    pub fn sentiment_quiz_add(
+        &self,
+        date: &str,
+        phase: &str,
+        forecast: &str,
+        note: &str,
+    ) -> Result<SentimentQuizRecord> {
+        let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.connection.execute(
+            "INSERT INTO sentiment_quiz(date,phase,forecast,note,created_at) VALUES (?,?,?,?,?)",
+            params![date, phase, forecast, note, created_at],
+        ).map_err(data_error)?;
+        Ok(SentimentQuizRecord {
+            id: self.connection.last_insert_rowid(),
+            date: date.into(),
+            phase: phase.into(),
+            forecast: forecast.into(),
+            note: note.into(),
+            created_at,
+            outcome: None,
+        })
+    }
+
+    pub fn sentiment_quiz_list(&self, limit: Option<usize>) -> Result<Vec<SentimentQuizRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id,date,phase,forecast,note,created_at FROM sentiment_quiz ORDER BY id DESC LIMIT ?",
+        ).map_err(data_error)?;
+        let rows = statement
+            .query_map([limit.map(|limit| limit as i64).unwrap_or(-1)], |row| {
+                Ok(SentimentQuizRecord {
+                    id: row.get(0)?,
+                    date: row.get(1)?,
+                    phase: row.get(2)?,
+                    forecast: row.get(3)?,
+                    note: row.get(4)?,
+                    created_at: row.get(5)?,
+                    outcome: None,
+                })
+            })
+            .map_err(data_error)?;
+        rows.map(|row| row.map_err(data_error)).collect()
     }
 
     pub fn entry_created_at(&self, id: i64) -> Result<String> {

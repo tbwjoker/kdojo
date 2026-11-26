@@ -14,6 +14,109 @@ registerHooks({
 
 const { backend } = await import('./backend.ts');
 
+test('情绪练习 Tauri 契约：匿名题号、直接日期、空 note、limit 和返回值', async () => {
+  const calls = [];
+  const outcome = {
+    horizon: 5, l0: 10, l5: 10, actual: 'down', correct: true,
+    premium5: null, maxBoard5: 4, limitDown5: 3.2,
+    rule: '未来5日涨停家数均值 > T0 涨停家数 为升温',
+  };
+  const record = { id: 7, date: '2026-11-02', phase: 'ice', forecast: 'down', note: '', createdAt: '2026-11-26T08:00:00Z', outcome };
+  const question = { quizId: 'opaque-id', history: [{ nLimitUp: 10, brokenRate: null, maxBoard: 2, ydayLimitupRet: null }] };
+  const stats = { total: 1, evaluated: 1, correct: 1, accuracy: 1, ciLow: 0.2065, ciHigh: 1, baselineUp: 0, baselineDown: 1, baseline: 1, edge: 0, verdict: 'insufficient', byPhase: [], byForecast: {} };
+  const responses = { sentiment_quiz_random: question, sentiment_quiz_add: record, sentiment_quiz_list: [record], sentiment_quiz_stats: stats };
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => { calls.push({ command, args }); return responses[command]; } } };
+  assert.deepEqual(await backend.sentimentQuizRandom(), question);
+  const input = { date: record.date, phase: 'ice', forecast: 'down', note: '' };
+  assert.deepEqual(await backend.sentimentQuizAdd(input), record);
+  const blindInput = { quizId: question.quizId, phase: 'repair', forecast: 'up', note: '溢价改善' };
+  assert.deepEqual(await backend.sentimentQuizAdd(blindInput), record);
+  assert.deepEqual(await backend.sentimentQuizList(), [record]);
+  await backend.sentimentQuizList(0);
+  await backend.sentimentQuizList(20);
+  assert.deepEqual(await backend.sentimentQuizStats(), stats);
+  assert.deepEqual(calls, [
+    { command: 'sentiment_quiz_random', args: {} },
+    { command: 'sentiment_quiz_add', args: input },
+    { command: 'sentiment_quiz_add', args: blindInput },
+    { command: 'sentiment_quiz_list', args: {} },
+    { command: 'sentiment_quiz_list', args: { limit: 0 } },
+    { command: 'sentiment_quiz_list', args: { limit: 20 } },
+    { command: 'sentiment_quiz_stats', args: {} },
+  ]);
+});
+
+test('情绪练习 mock：匿名、保存后揭晓、重复日期、实时统计、未评估及打卡隔离', async () => {
+  const storage = new Map();
+  globalThis.window = {
+    location: { search: '' }, setTimeout,
+    localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+  };
+  const initial = await backend.sentimentQuizStats();
+  assert.equal(initial.total, 36);
+  assert.equal(initial.evaluated, 36);
+  const checkins = await backend.phaseCheckins();
+  const question = await backend.sentimentQuizRandom();
+  assert.deepEqual(Object.keys(question).sort(), ['history', 'quizId']);
+  assert.equal(question.history.length, 20);
+  for (const point of question.history) {
+    assert.deepEqual(Object.keys(point).sort(), ['brokenRate', 'maxBoard', 'nLimitUp', 'ydayLimitupRet']);
+  }
+  const input = { quizId: question.quizId, phase: 'repair', forecast: 'up', note: '指标改善，记录判断依据' };
+  const saved = await backend.sentimentQuizAdd(input);
+  assert.equal(saved.note, input.note);
+  assert.equal(saved.reveal.windowData[saved.reveal.anchorIndex].date, saved.date);
+  const future = saved.reveal.windowData.slice(saved.reveal.anchorIndex + 1, saved.reveal.anchorIndex + 6);
+  assert.equal(future.length, 5);
+  assert.equal(saved.outcome.l5, future.reduce((sum, day) => sum + day.nLimitUp, 0) / 5);
+  assert.equal(saved.outcome.correct, saved.outcome.l5 > saved.outcome.l0);
+  assert.equal(saved.outcome.maxBoard5, Math.max(...future.map((day) => day.maxBoard)));
+  assert.equal((await backend.sentimentQuizAdd(input)).id, saved.id);
+  assert.equal((await backend.sentimentQuizStats()).total, initial.total + 1);
+  await assert.rejects(backend.sentimentQuizAdd({ ...input, forecast: 'down' }), /已保存/);
+  const repeated = await backend.sentimentQuizAdd({ date: saved.date, phase: 'ice', forecast: 'down', note: '' });
+  assert.notEqual(repeated.id, saved.id);
+  assert.equal(repeated.outcome.correct, !saved.outcome.correct);
+  assert.equal((await backend.sentimentQuizList(1))[0].id, repeated.id);
+  assert.deepEqual(await backend.sentimentQuizList(0), []);
+  await assert.rejects(backend.sentimentQuizList(10001));
+  await assert.rejects(backend.sentimentQuizAdd({ ...input, quizId: 'expired' }), /失效/);
+  await assert.rejects(backend.sentimentQuizAdd({ ...input, forecast: 'flat' }), /预判/);
+  const meta = await backend.getMeta();
+  const unavailable = await backend.sentimentQuizAdd({ date: meta.dailyRange[1], phase: 'climax', forecast: 'up', note: '没有未来数据' });
+  assert.equal(unavailable.outcome, null);
+  const stats = await backend.sentimentQuizStats();
+  const records = await backend.sentimentQuizList();
+  const evaluated = records.filter((row) => row.outcome);
+  assert.equal(stats.total, initial.total + 3);
+  assert.equal(stats.evaluated, initial.evaluated + 2);
+  assert.equal(stats.correct, evaluated.filter((row) => row.outcome.correct).length);
+  assert.equal(stats.baselineUp, evaluated.filter((row) => row.outcome.actual === 'up').length / evaluated.length);
+  assert.equal(stats.baseline, Math.max(stats.baselineUp, stats.baselineDown));
+  assert.equal(stats.edge, stats.accuracy - stats.baseline);
+  assert.ok(stats.ciLow <= stats.accuracy && stats.ciHigh >= stats.accuracy);
+  assert.equal(stats.byForecast.up.count + stats.byForecast.down.count, stats.total);
+  for (const group of stats.byPhase) {
+    const rows = evaluated.filter((row) => row.phase === group.phase);
+    assert.equal(group.count, records.filter((row) => row.phase === group.phase).length);
+    assert.equal(group.evaluated, rows.length);
+    assert.equal(group.forecastAccuracy, rows.filter((row) => row.outcome.correct).length / rows.length);
+    assert.equal(group.upRate, rows.filter((row) => row.outcome.actual === 'up').length / rows.length);
+  }
+  assert.deepEqual(await backend.phaseCheckins(), checkins);
+  const persisted = JSON.parse(storage.get('kdojo_mock_sentiment_quiz_v1'));
+  assert.ok(persisted.every((row) => !('outcome' in row) && !('reveal' in row)));
+  persisted[persisted.length - 1].date = saved.date;
+  storage.set('kdojo_mock_sentiment_quiz_v1', JSON.stringify(persisted));
+  assert.ok((await backend.sentimentQuizList(1))[0].outcome);
+  storage.set('kdojo_mock_sentiment_quiz_v1', '[]');
+  const empty = await backend.sentimentQuizStats();
+  assert.equal(empty.verdict, 'insufficient');
+  assert.equal(empty.accuracy, null);
+  assert.equal(empty.baseline, null);
+  assert.equal(empty.total, 0);
+});
+
 test('Tauri 参数保留 false/null，settings 只发送白名单字段', async () => {
   const calls = [];
   globalThis.window = {

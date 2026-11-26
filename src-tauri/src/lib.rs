@@ -8,6 +8,7 @@ mod local;
 pub mod model;
 mod news;
 pub mod review;
+pub mod sentiment_quiz;
 pub mod time;
 
 #[cfg(feature = "desktop")]
@@ -58,6 +59,10 @@ pub fn run() {
             training_set,
             phase_checkin,
             phase_checkins,
+            sentiment_quiz_random,
+            sentiment_quiz_add,
+            sentiment_quiz_list,
+            sentiment_quiz_stats,
             watchlist_get,
             watchlist_set,
             drawings_get,
