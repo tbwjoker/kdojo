@@ -342,7 +342,7 @@ def build_flags(store, after=None):
                 'max_board': int(boards.max(initial=0)), 'board_ladder': json.dumps(ladder),
                 'yday_limitup_ret': float(np.mean(returns[yday_up])) if yday_up.any() else None,
                 'yday_board_ret': float(np.mean(returns[yday_board])) if yday_board.any() else None,
-                'total_amount': float(group.amount.sum() / 100000)})
+                'total_amount': None if group.amount.isna().any() else float(group.amount.sum() / 100000)})
             day_flags.append(pa.table({'date': pa.array([day] * len(group), type=pa.date32()),
                 'code': group.code.tolist(), 'is_st': is_st, 'limit_up': np.where(defined, upper / 100, np.nan),
                 'limit_down': np.where(defined, lower / 100, np.nan), 'is_limit_up': sealed,

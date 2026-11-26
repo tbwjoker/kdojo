@@ -416,12 +416,18 @@ def update_case(tmp_path, monkeypatch):
     return args, client, now, minute_requests
 
 
-def test_full_update_transaction_and_second_run(update_case):
+def test_full_update_transaction_and_second_run(update_case, caplog):
     args, client, now, minute_requests = update_case
     store = args.store
     original = (store / 'daily/2026.parquet').read_bytes()
+    caplog.set_level('INFO', logger='update_daily')
     report = update_daily.run_update(args, client, now)
     assert report['last_day'] == '2026-11-25'
+    days = ['2026-11-23', '2026-11-24', '2026-11-25']
+    assert report['phases'] == {phase: {'status': 'committed', 'pending': [], 'committed': days}
+                                for phase in ('daily', 'minute')}
+    assert caplog.text.index('DAILY_PHASE_COMMITTED 2026-11-25') < caplog.text.index('MINUTE_MODE')
+    assert caplog.text.count('MINUTE_PHASE_COMMITTED') == caplog.text.count('DAY_COMMITTED') == 3
     assert [item['rows'] for item in report['days'].values()] == [1, 1, 1]
     assert [item['max_board'] for item in report['sentiment']] == [1, 2, 0]
     assert [item['minute']['available'] for item in report['days'].values()] == [1, 1, 1]
@@ -446,13 +452,18 @@ def test_later_day_failure_keeps_committed_day(update_case, monkeypatch):
     monkeypatch.setattr(update_daily, 'fetch_xgb', fail_second_day)
     with pytest.raises(UpdateStopped, match='synthetic 429'):
         update_daily.run_update(args, client, now)
-    for relative in ['daily/2026.parquet', 'daily_flags/2026.parquet', 'sentiment.parquet', 'factors.parquet',
-                     'minute/2026-11/600001.SH.parquet']:
-        assert max(pq.read_table(args.store / relative)['date'].to_pylist()) == date(2026, 11, 23)
+    for relative in ['daily/2026.parquet', 'daily_flags/2026.parquet', 'sentiment.parquet', 'factors.parquet']:
+        assert max(pq.read_table(args.store / relative)['date'].to_pylist()) == date(2026, 11, 25)
+    assert max(pq.read_table(args.store / 'minute_index.parquet')['last'].to_pylist()) == date(2026, 11, 23)
+    assert max(pq.read_table(args.store / 'minute/2026-11/600001.SH.parquet')['date'].to_pylist()) == date(2026, 11, 23)
     report = json.loads((args.store / 'daily_update_report.json').read_text())
-    assert report['last_day'] == '2026-11-23'
+    assert report['phases']['daily']['status'] == 'committed'
+    assert report['phases']['minute']['pending'] == ['2026-11-24', '2026-11-25']
     assert not list(args.store.glob('.daily-update-*'))
     assert not (args.store / 'update_transaction.json').exists()
+    monkeypatch.setattr(update_daily, 'fetch_xgb', lambda *args: None)
+    resumed = update_daily.run_update(args, client, now)
+    assert resumed['phases']['minute']['committed'] == report['phases']['minute']['pending']
 
 
 def test_all_market_minutes_exceed_top_200(update_case):
@@ -467,24 +478,108 @@ def test_all_market_minutes_exceed_top_200(update_case):
     assert all(summary['minute']['pool'] == 207 for summary in report['days'].values())
 
 
-def test_minute_transport_failure_discards_whole_day(update_case, monkeypatch):
+def test_minute_transport_failure_resumes_without_daily_source(update_case, monkeypatch):
     args, client, now, minute_requests = update_case
-    original_daily = (args.store / 'daily/2026.parquet').read_bytes()
+    original_index = (args.store / 'minute_index.parquet').read_bytes()
+    original_minute = (args.store / 'minute/2026-11/600001.SH.parquet').read_bytes()
 
     def fetch(*arguments, **kwargs):
         raise UpdateStopped('synthetic empty response')
 
-    monkeypatch.setattr(update_daily, 'fetch_minutes', fetch)
-    with pytest.raises(UpdateStopped, match='synthetic empty response'):
-        update_daily.run_update(args, client, now)
-    assert (args.store / 'daily/2026.parquet').read_bytes() == original_daily
-    assert not (args.store / 'daily_update_report.json').exists()
+    with monkeypatch.context() as failure:
+        failure.setattr(update_daily, 'fetch_minutes', fetch)
+        with pytest.raises(UpdateStopped, match='synthetic empty response'):
+            update_daily.run_update(args, client, now)
+    assert (args.store / 'minute_index.parquet').read_bytes() == original_index
+    assert (args.store / 'minute/2026-11/600001.SH.parquet').read_bytes() == original_minute
+    assert pq.read_table(args.store / 'sentiment.parquet')['n_limit_up'].to_pylist() == [0, 1, 1, 0]
+    daily = args.store / 'daily/2026.parquet'
+    assert max(pq.read_table(daily)['date'].to_pylist()) == date(2026, 11, 25)
+    modified = daily.stat().st_mtime_ns
+    report = json.loads((args.store / 'daily_update_report.json').read_text())
+    pending = report['phases']['minute']['pending']
+    assert report['phases']['minute']['status'] == 'failed'
+    assert pending == report['phases']['daily']['committed'] == ['2026-11-23', '2026-11-24', '2026-11-25']
+    monkeypatch.setattr(update_daily.BaostockSource, '__enter__', lambda *_: pytest.fail('不应连接日线源'))
+    monkeypatch.setattr(update_daily, 'fetch_quotes', lambda *_: pytest.fail('不应重复取日线快照'))
+    resumed = update_daily.run_update(args, client, now)
+    assert resumed['phases']['daily']['status'] == 'skipped'
+    assert resumed['phases']['minute']['committed'] == pending
+    assert max(pq.read_table(args.store / 'minute_index.parquet')['last'].to_pylist()) == date(2026, 11, 25)
+    assert daily.stat().st_mtime_ns == modified
     assert not list(args.store.glob('.daily-update-*'))
+
+
+def test_empty_minute_coverage_is_not_a_pending_transaction(update_case, monkeypatch):
+    args, client, now, minute_requests = update_case
+    original = update_daily.fetch_minutes
+    monkeypatch.setattr(update_daily, 'fetch_minutes', lambda *args: [row for row in original(*args)
+                                                                      if row[0].startswith('20261120')])
+    report = update_daily.run_update(args, client, now)
+    assert all(details['minute']['available'] == 0 for details in report['days'].values())
+    assert max(pq.read_table(args.store / 'minute_index.parquet')['last'].to_pylist()) == update_daily.BENCHMARK
+    monkeypatch.setattr(update_daily, 'fetch_minutes', lambda *_: pytest.fail('已提交的分钟缺口不重复请求'))
+    assert update_daily.run_update(args, client, now)['unchanged']
+
+
+def test_beijing_fill_repairs_later_snapshot_and_sentiment(update_case, monkeypatch, caplog):
+    args, client, now, minute_requests = update_case
+    store = args.store
+    code = '920001.BJ'
+    baseline = {**update_daily.read_day(store, 'daily', update_daily.BENCHMARK)[0], 'code': code}
+    for relative in ['daily/2026.parquet', 'factors.parquet']:
+        path = store / relative
+        append_table(path, pa.Table.from_pylist([baseline], schema=pq.read_schema(path)), ['code', 'date'], ['code', 'date'])
+    build_flags(store)
+    official = update_daily.fetch_official_stocks(client)
+    official[code] = {'name': '京股', 'listing_date': baseline['listing_date']}
+    monkeypatch.setattr(update_daily, 'fetch_official_stocks', lambda *_: official)
+    first, last = date(2026, 11, 23), date(2026, 11, 25)
+    quote = {**baseline, 'date': last, 'timestamp': datetime(2026, 11, 25, 15), 'name': '京股', 'pre_close': 13.,
+             'open': 13., 'high': 13., 'low': 13., 'close': 13.}
+    monkeypatch.setattr(update_daily, 'fetch_quotes', lambda *_: {code: quote})
+    original_minutes, original_timeline = update_daily.fetch_minutes, update_daily.fetch_timeline
+    stamps = [datetime(2026, 11, 23, 9, 30) + timedelta(minutes=offset) for offset in range(121)]
+    stamps.extend(datetime(2026, 11, 23, 13, 1) + timedelta(minutes=offset) for offset in range(120))
+    bars = [[stamp.strftime('%Y%m%d%H%M'), '10', '13', '13', '10', '1'] for stamp in stamps]
+
+    def minutes(client, symbol, get=None):
+        daily_report = json.loads((store / 'daily_update_report.json').read_text())
+        assert [details['beijing_gap'] for details in daily_report['days'].values()] == [1, 1, 0]
+        assert [entry['n_limit_up'] for entry in daily_report['sentiment']] == [1, 1, 0]
+        return bars if symbol == code else original_minutes(client, symbol, get)
+
+    monkeypatch.setattr(update_daily, 'fetch_minutes', minutes)
+    monkeypatch.setattr(update_daily, 'fetch_timeline', lambda client, symbol, get=None:
+                        {first: {'pre_close': 10., 'volume': 241., 'amount': None, 'minutes': {}}} if symbol == code
+                        else original_timeline(client, symbol, get))
+    report = update_daily.run_update(args, client, now)
+    assert 'BEIJING_GAP 2026-11-23' in caplog.text
+    assert [details['beijing_gap'] for details in report['days'].values()] == [0, 1, 0]
+    assert [entry['n_limit_up'] for entry in report['sentiment']] == [2, 1, 0]
+    assert report['sentiment'][0]['total_amount'] is None
+    for relative in ['daily/2026.parquet', 'factors.parquet']:
+        rows = pq.read_table(store / relative, filters=[('code', '=', code)]).to_pylist()
+        assert [(row['date'], row['listing_age'], row['hfq']) for row in rows] == [
+            (update_daily.BENCHMARK, 500, 2.), (first, 501, 2.), (last, 502, 2.)]
+    assert next(row for row in update_daily.read_day(store, 'daily_flags', first) if row['code'] == code)['is_limit_up']
+
+
+def test_minute_validation_failure_cannot_publish_minute_phase(update_case, monkeypatch):
+    args, client, now, minute_requests = update_case
+    monkeypatch.setattr(update_daily, 'compare_minutes', lambda *_: None)
+    with pytest.raises(UpdateStopped, match='分钟基准一致性不达标'):
+        update_daily.run_update(args, client, now)
+    assert not json.loads((args.store / 'public_validation.json').read_text())['passed']
+    assert max(pq.read_table(args.store / 'minute_index.parquet')['last'].to_pylist()) == update_daily.BENCHMARK
+    report = json.loads((args.store / 'daily_update_report.json').read_text())
+    assert report['phases']['daily']['status'] == 'committed'
+    assert not report['phases']['minute']['committed']
 
 
 def test_waf_stops_requests_and_records_next_run_downgrade(update_case, monkeypatch):
     args, client, now, minute_requests = update_case
-    original = (args.store / 'daily/2026.parquet').read_bytes()
+    original = (args.store / 'minute_index.parquet').read_bytes()
     calls = []
 
     def blocked(*arguments, **kwargs):
@@ -495,7 +590,8 @@ def test_waf_stops_requests_and_records_next_run_downgrade(update_case, monkeypa
     with pytest.raises(RateLimited):
         update_daily.run_update(args, client, now)
     assert len(calls) == 1
-    assert (args.store / 'daily/2026.parquet').read_bytes() == original
+    assert (args.store / 'minute_index.parquet').read_bytes() == original
+    assert max(pq.read_table(args.store / 'sentiment.parquet')['date'].to_pylist()) == date(2026, 11, 25)
     policy = json.loads((args.store / 'minute_policy.json').read_text())
     assert policy['mode'] == 'candidates'
     assert '501' in policy['reason']
@@ -623,3 +719,33 @@ def test_cached_getter_reuses_payload_on_disk(tmp_path):
     first = update_daily.cached_getter(client, tmp_path, '000001.SZ', 'm1')('u', {})
     second = update_daily.cached_getter(client, tmp_path, '000001.SZ', 'm1')('u', {})
     assert first == second == {'ok': 1} and calls == ['u'] and client.cache_hits == 1
+
+
+def test_beijing_gap_carries_factor_instead_of_cross_gap_ratio():
+    from datetime import date
+    calendar = [date(2026, 11, d) for d in (20, 23, 24, 25, 26)]
+    previous = {'code': '920002.BJ', 'date': date(2026, 11, 20), 'close': 40.0, 'hfq': 2.0,
+                'listing_date': date(2020, 1, 1), 'listing_age': 100}
+    row = {'code': '920002.BJ', 'date': date(2026, 11, 26), 'pre_close': 45.0, 'close': 46.0}
+    result = update_daily.extend_factor(row, previous, date(2020, 1, 1), calendar)
+    assert result['hfq'] == 2.0 and result['listing_age'] == 101
+    main = dict(row, code='600000.SH')
+    previous_main = dict(previous, code='600000.SH', date=date(2026, 11, 25))
+    assert update_daily.extend_factor(main, previous_main, None, calendar)['hfq'] == pytest.approx(2.0 * 40 / 45)
+
+
+def test_beijing_listed_inside_gap_initializes_from_first_row():
+    from datetime import date
+    calendar = [date(2026, 11, d) for d in (20, 23, 24, 25, 26)]
+    row = {'code': '920067.BJ', 'date': date(2026, 11, 26), 'pre_close': 10.0, 'close': 11.0}
+    result = update_daily.extend_factor(row, None, date(2026, 11, 24), calendar)
+    assert result['hfq'] == 1.0 and result['listing_age'] == 3
+    with pytest.raises(UpdateStopped):
+        update_daily.extend_factor(dict(row, code='600001.SH'), None, date(2026, 11, 24), calendar)
+
+
+def test_beijing_without_listing_date_or_history_initializes():
+    from datetime import date
+    row = {'code': '920067.BJ', 'date': date(2026, 11, 26), 'pre_close': 10.0, 'close': 11.0}
+    result = update_daily.extend_factor(row, None, None, [date(2026, 11, 26)])
+    assert result['hfq'] == 1.0 and result['listing_age'] is None

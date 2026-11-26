@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext
-from datetime import date, datetime, time as clock_time
+from contextlib import closing, contextmanager, ExitStack
+from datetime import date, datetime, time as clock_time, timedelta
 import fcntl
 import gzip
 import hashlib
@@ -39,6 +39,7 @@ LOG = logging.getLogger('update_daily')
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 BENCHMARK = date(2026, 11, 20)
 MINUTE_VALIDATION_VERSION = 2
+MINUTE_WINDOW_DAYS = 5
 MINUTE_RATE_THRESHOLDS = {'open_cents': .90, 'high_cents': .90, 'low_cents': .90,
                           'close_cents': .995, 'volume': .995, 'amount': .95}
 SSE_URL = 'https://query.sse.com.cn/sseQuery/commonQuery.do'
@@ -238,21 +239,47 @@ def closed_calendar(source, start, now):
     return source.calendar(start, now)
 
 
-def extend_factor(row, previous, listing_date=None):
+def trading_calendar(store, extra_days=()):
+    path = store / 'sentiment.parquet'
+    days = set(pq.read_table(path, columns=['date'])['date'].to_pylist()) if path.exists() else set()
+    return sorted(days | set(extra_days))
+
+
+def trading_days_between(calendar, start, end):
+    """calendar 中 start < d <= end 的交易日数。"""
+    import bisect
+    return bisect.bisect_right(calendar, end) - bisect.bisect_right(calendar, start)
+
+
+def extend_factor(row, previous, listing_date=None, calendar=None):
     if not row.get('pre_close') or row['pre_close'] <= 0:
         raise UpdateStopped(f'{row["code"]} {row["date"]} 缺少可靠昨收，禁止递推因子')
+    beijing = row['code'].endswith('.BJ')
     if previous is None:
-        if listing_date != row['date']:
-            raise UpdateStopped(f'{row["code"]} 缺少历史基准，不能当作新股初始化')
-        return {**row, 'hfq': 1.0, 'listing_date': listing_date, 'listing_age': 1}
+        if listing_date == row['date']:
+            return {**row, 'hfq': 1.0, 'listing_date': listing_date, 'listing_age': 1}
+        # 北交所：上市日落在我们拿不到数据的缺口里，从第一条可得日线起以 hfq=1 起算
+        if beijing and listing_date is None:
+            # 北交所官方名单不给上市日；缺口内新上市的股票从首条可得日线起算，上市天数未知
+            LOG.warning('BEIJING_LATE_INIT %s 无上市日、无历史日线，首条 %s，hfq 从 1 起算', row['code'], row['date'])
+            return {**row, 'hfq': 1.0, 'listing_date': None, 'listing_age': None}
+        if beijing and calendar and listing_date and listing_date < row['date']:
+            age = trading_days_between(calendar, listing_date, row['date']) + 1
+            LOG.warning('BEIJING_LATE_INIT %s 上市 %s 首条日线 %s，hfq 从 1 起算', row['code'], listing_date, row['date'])
+            return {**row, 'hfq': 1.0, 'listing_date': listing_date, 'listing_age': age}
+        raise UpdateStopped(f'{row["code"]} 缺少历史基准，不能当作新股初始化')
     factor = previous.get('hfq')
-    if factor is not None and math.isfinite(factor):
+    steps = trading_days_between(calendar, previous['date'], row['date']) if calendar else 1
+    if beijing and steps > 1:
+        # 北交所缺口：缺口内昨收未知，跨缺口价格比不是除权比例；假定缺口内无除权，沿用因子
+        LOG.warning('BEIJING_FACTOR_CARRY %s %s -> %s 跨 %s 个交易日，沿用 hfq', row['code'], previous['date'], row['date'], steps)
+    elif factor is not None and math.isfinite(factor):
         factor *= previous['close'] / row['pre_close']
     else:
         factor = None
     age = previous.get('listing_age')
     return {**row, 'hfq': factor, 'listing_date': previous.get('listing_date'),
-            'listing_age': age + 1 if age is not None else None}
+            'listing_age': age + 1 if age is not None else None}  # 与 build.py 一致：按已有日线行数计
 
 
 def validate_overlap(source, stored, stored_flags):
@@ -296,7 +323,7 @@ def validate_overlap(source, stored, stored_flags):
     return report
 
 
-def append_table(path, incoming, keys, sort_keys, row_group_size=65536):
+def append_table(path, incoming, keys, sort_keys, row_group_size=65536, *, replace_keys=False):
     if not incoming.num_rows:
         return False
     connection = duckdb.connect()
@@ -312,10 +339,13 @@ def append_table(path, incoming, keys, sort_keys, row_group_size=65536):
             connection.register('incoming', incoming.cast(schema))
             connection.read_parquet(str(path)).create_view('existing')
             condition = ' AND '.join(f'incoming."{column}" IS NOT DISTINCT FROM existing."{column}"' for column in keys)
-            connection.sql(f'SELECT incoming.* FROM incoming ANTI JOIN existing ON {condition}').create_view('new_rows')
-            if connection.sql('SELECT count(*) FROM new_rows').fetchall()[0][0] == 0:
-                return False
-            query = 'SELECT * FROM existing UNION ALL SELECT * FROM new_rows'
+            if replace_keys:
+                query = f'SELECT existing.* FROM existing ANTI JOIN incoming ON {condition} UNION ALL SELECT * FROM incoming'
+            else:
+                connection.sql(f'SELECT incoming.* FROM incoming ANTI JOIN existing ON {condition}').create_view('new_rows')
+                if connection.sql('SELECT count(*) FROM new_rows').fetchall()[0][0] == 0:
+                    return False
+                query = 'SELECT * FROM existing UNION ALL SELECT * FROM new_rows'
         else:
             query = 'SELECT * FROM incoming'
         ordering = ', '.join(f'"{column}"' for column in sort_keys)
@@ -412,11 +442,14 @@ def read_day(store, directory, day):
     return pq.read_table(store / directory / f'{day.year}.parquet', filters=[('date', '=', day)]).to_pylist()
 
 
-def latest_rows(store):
+def latest_rows(store, before=None, codes=None):
     connection = duckdb.connect()
     try:
         connection.read_parquet(str(store / 'daily/*.parquet')).create_view('daily_history')
-        return connection.sql('SELECT * FROM daily_history QUALIFY row_number() OVER (PARTITION BY code ORDER BY date DESC)=1').to_arrow_table().to_pylist()
+        restriction = 'WHERE date < ? AND code IN (SELECT unnest(?))' if before else ''
+        return connection.sql(f'SELECT * FROM daily_history {restriction} QUALIFY '
+                              'row_number() OVER (PARTITION BY code ORDER BY date DESC)=1',
+                              params=[before, codes] if before else None).to_arrow_table().to_pylist()
     finally:
         connection.close()
 
@@ -429,7 +462,7 @@ def progress(client, phase, position, total, started):
                  phase, position, total, elapsed / 60, remaining / 60, client.requests)
 
 
-def collect_minutes(client, transaction, day, days, universe, names, cache, daily_codes):
+def collect_minutes(client, transaction, day, universe, names, cache, daily_codes):
     stage, store = transaction.stage, transaction.store
     schema_paths = (store / 'minute').glob('*/*.parquet')
     sample = next(schema_paths, None)
@@ -525,8 +558,7 @@ def fetch_xgb(script, days, transaction, client):
 def run_update(args, client, now):
     source = BaostockSource()
     try:
-        with source:
-            return run_update_source(args, client, source, now)
+        return run_update_source(args, client, source, now)
     finally:
         client.baostock_requests = source.requests
         client.baostock_retries = getattr(source, 'retries', 0)
@@ -676,49 +708,23 @@ def minute_candidates(rows, previous_limits, st_codes=()):
     return selected
 
 
-def run_update_cached(args, client, source, now, cache):
-    started = time.monotonic()
-    store = args.store.resolve()
-    old_rows = latest_rows(store)
-    previous = {row['code']: row for row in old_rows}
-    last_day = max(row['date'] for row in old_rows)
-    calendar = closed_calendar(source, min(BENCHMARK, last_day), now)
-    days = [day for day in calendar if day > last_day]
-    if not days:
-        LOG.info('无需更新：store=%s，公开日历最近收盘=%s', last_day, calendar[-1])
-        return {'last_day': str(last_day), 'days': {}, 'unchanged': True}
-    if BENCHMARK not in calendar:
-        raise UpdateStopped('公开日历没有基准日 2026-11-20')
-    LOG.info('待补交易日 %s；最新已有 %s', ', '.join(map(str, days)), last_day)
-    baseline = read_day(store, 'daily', BENCHMARK)
+def load_calibration(store, baseline):
     baseline_fields = ('code', 'date', 'open', 'high', 'low', 'close', 'pre_close', 'volume', 'amount')
     baseline_prices = [{field: row[field] for field in baseline_fields} for row in sorted(baseline, key=lambda row: row['code'])]
     fingerprint = hashlib.sha256(json.dumps(baseline_prices, default=str, sort_keys=True).encode()).hexdigest()
     calibration_path = store / 'public_validation.json'
     calibration = json.loads(calibration_path.read_text()) if calibration_path.exists() else {}
-    calibrated = (calibration.get('source') == SOURCE_VERSION and calibration.get('fingerprint') == fingerprint and
-                  calibration.get('passed') and calibration.get('minute', {}).get('version') == MINUTE_VALIDATION_VERSION)
-    official = fetch_official_stocks(client)
-    names = {row['code']: row['name'] for row in pq.read_table(store / 'names.parquet').to_pylist()}
-    universe = sorted(set(names) | set(official) | set(previous))
-    estimate_requests = len(universe) * 2 + math.ceil(len(universe) / 100) + len(days)
-    average_latency = client.network_seconds / max(client.requests, 1)
-    estimate_seconds = estimate_requests * (1. + average_latency)
-    LOG.info('ESTIMATE 股票池=%s，新交易日=%s，腾讯预计请求=%s；仅间隔下限 %.1f 分钟，按已观察延迟估计 %.1f 分钟；另加 Baostock 串行查询，严格串行',
-             len(universe), len(days), estimate_requests, estimate_requests / 60, estimate_seconds / 60)
+    if calibration.get('source') != SOURCE_VERSION or calibration.get('fingerprint') != fingerprint:
+        return {'source': SOURCE_VERSION, 'fingerprint': fingerprint, 'passed': False}
+    return calibration
+
+
+def fetch_daily_rows(store, client, source, days, last_day, universe, names, baseline, calibration):
+    calibrated = calibration.get('daily', {}).get('passed', False)
     quotes = fetch_quotes(client, universe) if calibrated and len(days) == 1 else {}
-    names.update({code: entry['name'] for code, entry in official.items()})
     baseline_source = []
     fetched_daily = []
-    errors = []
     daily_started = time.monotonic()
-    sample = next((store / 'minute').glob('*/*.parquet'), None)
-    if sample is None:
-        raise UpdateStopped('store 缺少分钟 schema')
-    minute_schema = pq.read_schema(sample)
-    minute_totals = {'stocks': 0, 'bars': 0, 'matches': {field: 0 for field in
-                     ('open_cents', 'high_cents', 'low_cents', 'close_cents', 'volume', 'amount')}}
-    validation_days = set(days) | {BENCHMARK}
     for position, code in enumerate(universe, 1):
         current = snapshot_daily(quotes.get(code))
         if calibrated and len(days) == 1 and current and current['date'] == days[0]:
@@ -754,15 +760,22 @@ def run_update_cached(args, client, source, now, cache):
                 for field, value in current.items():
                     if by_key[key].get(field) is None:
                         by_key[key][field] = value
-    policy_path = store / 'minute_policy.json'
-    policy = json.loads(policy_path.read_text()) if policy_path.exists() else {'mode': 'all'}
-    last_flags = read_day(store, 'daily_flags', last_day)
-    previous_limits = {row['code'] for row in last_flags if row['is_limit_up']}
-    candidate_codes = minute_candidates(list(by_key.values()), previous_limits, {row['code'] for row in last_flags if row['is_st']})
-    missing_beijing = {code for code in universe if code.endswith('.BJ') and
-                       any((code, day) not in by_key for day in days if (official.get(code, {}).get('listing_date') or day) <= day)}
-    minute_universe = sorted((candidate_codes | missing_beijing) & set(universe)) if policy['mode'] == 'candidates' else universe
-    LOG.info('MINUTE_MODE %s 股票数=%s 原因=%s', policy['mode'], len(minute_universe), policy.get('reason', 'default'))
+    calibration['daily'] = validation
+    return by_key
+
+
+def fetch_minute_rows(args, client, now, cache, days, minute_universe, calibration):
+    store = args.store
+    sample = next((store / 'minute').glob('*/*.parquet'), None)
+    if sample is None:
+        raise UpdateStopped('store 缺少分钟 schema')
+    minute_schema = pq.read_schema(sample)
+    calibrated = (calibration.get('passed') and calibration.get('minute', {}).get('passed') and
+                  calibration['minute'].get('version') == MINUTE_VALIDATION_VERSION)
+    minute_totals = {'stocks': 0, 'bars': 0, 'matches': dict.fromkeys(MINUTE_RATE_THRESHOLDS, 0)}
+    validation_days = set(days) | {BENCHMARK}
+    errors = []
+    beijing = {day: [] for day in days}
     # 腾讯原始响应落盘，重跑时断点续抓；先抓只保留最近 800 根的 1 分钟 K 线，再抓保留五日的分时
     raw_root = store / '.update-cache/tencent' / str(days[-1])
     minute_started = time.monotonic()
@@ -787,8 +800,8 @@ def run_update_cached(args, client, source, now, cache):
             write_table(pa.Table.from_pylist(minute_rows, schema=minute_schema), cache / f'{code}.parquet', row_group_size=1205)
             if code.endswith('.BJ'):
                 for row in aggregate_daily(code, minute_rows, timeline):
-                    if row['date'] in days and (code, row['date']) not in by_key:
-                        by_key[(code, row['date'])] = row
+                    if row['date'] in beijing:
+                        beijing[row['date']].append(row)
         except SourceError as error:
             errors.append(code)
             LOG.error('MINUTE_ERROR %s %s', code, error)
@@ -801,94 +814,235 @@ def run_update_cached(args, client, source, now, cache):
         progress(client, '腾讯分钟', position, len(minute_universe), minute_started)
     if errors:
         raise UpdateStopped(f'{len(errors)} 只分钟请求错误；不提交缺口交易日')
-    additions = {day: [] for day in days}
-    for (code, day), row in sorted(by_key.items()):
-        row = extend_factor(row, previous.get(code), official.get(code, {}).get('listing_date'))
-        previous[code] = row
-        additions[day].append(row)
     if not calibrated:
         minute_validation = minute_validation_report(minute_totals)
+        (store / '.update-cache').mkdir(exist_ok=True)
         atomic_json(store / '.update-cache/minute_validation.json', minute_validation)
-        calibration = {'source': SOURCE_VERSION, 'fingerprint': fingerprint, 'daily': validation,
-                       'minute': minute_validation, 'passed': validation['passed'] and minute_validation['passed']}
+        calibration.update(minute=minute_validation, passed=calibration['daily']['passed'] and minute_validation['passed'])
     LOG.info('11-20 分钟一致性 %s', json.dumps(calibration['minute'], ensure_ascii=False))
     if not calibration['passed']:
         raise UpdateStopped('日线或分钟基准一致性不达标；禁止写入，检查单位和数据源')
-    # 北交所：腾讯 1 分钟接口不提供、Baostock 不覆盖，拿不到时记为缺口（等卖家数据 import_vendor 补），
-    # 覆盖门槛只对沪深两市检查
+    return beijing
+
+
+def prepare_daily_rows(by_key, days, old_rows, last_day, official, calendar=None):
+    previous = {row['code']: row for row in old_rows}
+    additions = {day: [] for day in days}
+    for (code, day), row in sorted(by_key.items()):
+        row = extend_factor(row, previous.get(code), official.get(code, {}).get('listing_date'), calendar)
+        previous[code] = row
+        additions[day].append(row)
     expected = sum(row['date'] == last_day and not row['code'].endswith('.BJ') for row in old_rows)
-    beijing_gaps = {}
     for day in days:
         present = sum(not row['code'].endswith('.BJ') for row in additions[day])
         if present < expected * .98:
             raise UpdateStopped(f'{day} 沪深覆盖不足：{present}/{expected}')
-        beijing_gaps[str(day)] = sum(row['date'] == last_day and row['code'].endswith('.BJ') for row in old_rows) - \
-            sum(row['code'].endswith('.BJ') for row in additions[day])
-        if beijing_gaps[str(day)] > 0:
-            LOG.warning('BEIJING_GAP %s 北交所缺 %s 只，待卖家数据补齐', day, beijing_gaps[str(day)])
+    return additions
+
+
+def stage_daily_rows(stage, year, rows, schema, *, repair=False):
+    keys = ['code', 'date']
+    append_table(stage / 'daily' / f'{year}.parquet', pa.Table.from_pylist(rows, schema=schema),
+                 keys, keys, replace_keys=repair)
+    factor_path = stage / 'factors.parquet'
+    factors = pa.Table.from_pylist([row for row in rows if row['hfq'] is not None], schema=pq.read_schema(factor_path))
+    append_table(factor_path, factors, keys, keys, replace_keys=repair)
+
+
+def repair_beijing(transaction, day, missing_rows, official):
+    codes = [row['code'] for row in missing_rows]
+    previous = {row['code']: row for row in latest_rows(transaction.store, before=day, codes=codes)}
+    calendar = trading_calendar(transaction.stage if (transaction.stage / 'sentiment.parquet').exists() else transaction.store, [day])
+    for path in sorted((transaction.stage / 'daily').glob('*.parquet')):
+        if int(path.stem) < day.year:
+            continue
+        later = pq.read_table(path, filters=[('code', 'in', codes), ('date', '>', day)]).to_pylist()
+        rows = (missing_rows if int(path.stem) == day.year else []) + later
+        repaired = []
+        for row in sorted(rows, key=lambda item: item['date']):
+            code = row['code']
+            updated = extend_factor(row, previous.get(code), official.get(code, {}).get('listing_date'), calendar)
+            previous[code] = updated
+            repaired.append(updated)
+        if repaired:
+            stage_daily_rows(transaction.stage, path.stem, repaired, pq.read_schema(path), repair=True)
+    build_flags(transaction.stage)
+
+
+def phase_status(days):
+    return {'status': 'pending' if days else 'skipped', 'pending': list(map(str, days)), 'committed': []}
+
+
+def record_minute_failure(store, backup_root, error):
+    path = store / 'daily_update_report.json'
+    if not path.exists():
+        return
+    committed = json.loads(path.read_text())
+    state = committed.get('phases', {}).get('minute', {})
+    if not state.get('pending'):
+        return
+    state.update(status='failed', error=str(error) or type(error).__name__)
+    with closing(StoreTransaction(store, backup_root)) as transaction:
+        atomic_json(transaction.stage / path.name, committed)
+        transaction.commit()
+
+
+def stage_progress(transaction, phase, day, report, calibration, client, source, started):
+    stage = transaction.stage
+    state = report['phases'][phase]
+    state['pending'].remove(str(day))
+    state['committed'].append(str(day))
+    state['status'] = 'partial' if state['pending'] else 'committed'
+    dates = [date.fromisoformat(stamp) for stamp in report['days']]
+    sentiments = pq.read_table(stage / 'sentiment.parquet', filters=[('date', 'in', dates)]).to_pylist()
+    report['sentiment'] = [{**entry, 'date': str(entry['date'])} for entry in sentiments]
+    report.update(last_day=max(report['last_day'], str(day)), validation=calibration['daily'],
+                  minute_validation=calibration.get('minute'), market_requests=client.requests,
+                  xgb_requests=client.xgb_requests, baostock_requests=source.requests,
+                  requests=client.requests + client.xgb_requests + source.requests,
+                  retries=getattr(client, 'retries', 0) + getattr(source, 'retries', 0),
+                  cache_hits=getattr(client, 'cache_hits', 0), seconds=round(time.monotonic() - started, 2))
+    manifest_path = transaction.store / 'daily_update_manifest.json'
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {'days': {}}
+    manifest['days'][str(day)] = report['days'][str(day)]
+    manifest.update(source=SOURCE_VERSION, last_day=report['last_day'], validation=report['validation'])
+    atomic_json(stage / manifest_path.name, manifest)
+    atomic_json(stage / 'daily_update_report.json', report)
+    atomic_json(stage / 'public_validation.json', calibration)
+    return next(entry for entry in sentiments if entry['date'] == day)
+
+
+def commit_daily_phase(args, client, source, started, days, last_day, additions, names, official, report, calibration):
+    store = args.store.resolve()
     schema = pq.read_schema(store / 'daily' / f'{last_day.year}.parquet')
-    factor_schema = pq.read_schema(store / 'factors.parquet')
     names_table = pa.Table.from_pylist([{'code': code, 'name': names[code]} for code in sorted(names)],
-                                     schema=pq.read_schema(store / 'names.parquet'))
-    report = {'source': SOURCE_VERSION, 'last_day': str(last_day), 'validation': validation,
-              'minute_validation': calibration['minute'], 'days': {}, 'sentiment': [],
-              'minute_mode': policy['mode'], 'downgrade_reason': policy.get('reason'),
-              'beijing_daily_supplement': len(missing_beijing),
-              'estimate_requests': estimate_requests, 'estimate_seconds': estimate_seconds,
-              'valuation_note': 'Baostock 股/100→手、元/1000→千元；历史 circ_mv 由成交量/换手率推算，total_mv 无可靠源时为空。'}
-    with nullcontext(cache):
-        for day in days:
-            transaction = StoreTransaction(store, args.backup_root)
-            try:
-                stage = transaction.stage
-                table = pa.Table.from_pylist(additions[day], schema=schema)
-                append_table(stage / 'daily' / f'{day.year}.parquet', table, ['code', 'date'], ['code', 'date'])
-                factors = pa.Table.from_pylist([row for row in additions[day] if row['hfq'] is not None], schema=factor_schema)
-                append_table(stage / 'factors.parquet', factors, ['code', 'date'], ['code', 'date'])
-                build_flags(stage, after=last_day)
-                if any(row.get('amount') is None for row in additions[day]):
-                    sentiment_table = pq.read_table(stage / 'sentiment.parquet')
-                    sentiment_rows = sentiment_table.to_pylist()
-                    for entry in sentiment_rows:
-                        if entry['date'] == day:
-                            entry['total_amount'] = None
-                    write_table(pa.Table.from_pylist(sentiment_rows, schema=sentiment_table.schema), stage / 'sentiment.parquet')
-                    LOG.warning('DAILY_AMOUNT_MISSING %s：五日窗口外的金额为空，total_amount 留空', day)
-                write_table(names_table, stage / 'names.parquet')
-                day_universe = [code for code in minute_universe if (official.get(code, {}).get('listing_date') or day) <= day]
-                coverage = collect_minutes(client, transaction, day, days, day_universe, names, cache,
-                                           {row['code'] for row in additions[day]})
-                fetch_xgb(args.xgb_script, [day], transaction, client)
-                sentiment = pq.read_table(stage / 'sentiment.parquet', filters=[('date', '=', day)]).to_pylist()[0]
-                report['days'][str(day)] = {'rows': len(additions[day]), 'minute': coverage,
-                                            'backup_root': str(transaction.backup_root)}
-                report['sentiment'].append({**sentiment, 'date': str(day)})
-                report.update(last_day=str(day), market_requests=client.requests, xgb_requests=client.xgb_requests,
-                              baostock_requests=source.requests, requests=client.requests + client.xgb_requests + source.requests,
-                              retries=getattr(client, 'retries', 0) + getattr(source, 'retries', 0),
-                              cache_hits=getattr(client, 'cache_hits', 0),
-                              seconds=round(time.monotonic() - started, 2))
-                manifest_path = store / 'daily_update_manifest.json'
-                manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {'days': {}}
-                manifest['days'].update(report['days'])
-                manifest.update(source=SOURCE_VERSION, last_day=str(day), validation=validation)
-                atomic_json(stage / 'daily_update_manifest.json', manifest)
-                atomic_json(stage / 'daily_update_report.json', report)
-                atomic_json(stage / 'public_validation.json', calibration)
-                minute_manifest = stage / 'manifests/public' / f'{day}.json'
-                minute_manifest.parent.mkdir(parents=True, exist_ok=True)
-                atomic_json(minute_manifest, {'source': SOURCE_VERSION, 'date': str(day), 'coverage': coverage,
-                                            'universe': day_universe})
-                transaction.commit()
-                last_day = day
-                LOG.info('DAY_COMMITTED %s 日线=%s 分钟=%s/%s 缺失=%s；涨停=%s 炸板率=%.6f 最高板=%s 昨日涨停溢价=%s；耗时 %.1f 秒 请求=%s',
-                    day, len(additions[day]), coverage['available'], coverage['pool'], len(coverage['missing']),
-                    sentiment['n_limit_up'], sentiment['broken_rate'], sentiment['max_board'], sentiment['yday_limitup_ret'],
-                    time.monotonic() - started, client.requests + client.xgb_requests + source.requests)
-            finally:
-                transaction.close()
+                                       schema=pq.read_schema(store / 'names.parquet'))
+    expected_beijing = {row['code'] for row in read_day(store, 'daily', last_day) if row['code'].endswith('.BJ')}
+    expected_beijing.update(code for code in official if code.endswith('.BJ'))
+    for day in days:
+        rows = additions[day]
+        present = {row['code'] for row in rows}
+        gaps = sum((official.get(code, {}).get('listing_date') or day) <= day for code in expected_beijing - present)
+        if gaps:
+            LOG.warning('BEIJING_GAP %s 北交所缺 %s 只，待分钟聚合或卖家数据补齐', day, gaps)
+        with closing(StoreTransaction(store, args.backup_root)) as transaction:
+            stage_daily_rows(transaction.stage, day.year, rows, schema)
+            build_flags(transaction.stage, after=last_day)
+            if any(row.get('amount') is None for row in rows):
+                LOG.warning('DAILY_AMOUNT_MISSING %s：日线金额缺失，total_amount 留空', day)
+            write_table(names_table, transaction.stage / 'names.parquet')
+            report['days'][str(day)] = {'rows': len(rows), 'beijing_gap': gaps,
+                                        'daily_backup_root': str(transaction.backup_root)}
+            sentiment = stage_progress(transaction, 'daily', day, report, calibration, client, source, started)
+            transaction.commit()
+        last_day = day
+        LOG.info('DAILY_PHASE_COMMITTED %s 涨停=%s 炸板率=%.6f 最高板=%s 昨日涨停溢价=%s', day,
+                 sentiment['n_limit_up'], sentiment['broken_rate'], sentiment['max_board'], sentiment['yday_limitup_ret'])
+
+
+def run_minute_phase(args, client, source, started, now, cache, days, prior_day, universe, names, official, report, calibration):
+    store = args.store.resolve()
+    daily = {day: read_day(store, 'daily', day) for day in days}
+    daily_codes = {day: {row['code'] for row in rows} for day, rows in daily.items()}
+    last_flags = read_day(store, 'daily_flags', prior_day)
+    missing_beijing = {code for code in universe if code.endswith('.BJ') and any(
+        code not in daily_codes[day] and (official.get(code, {}).get('listing_date') or day) <= day for day in days)}
+    report['beijing_daily_supplement'] = len(missing_beijing)
+    if report['minute_mode'] == 'candidates':
+        candidates = minute_candidates([row for rows in daily.values() for row in rows],
+                                       {row['code'] for row in last_flags if row['is_limit_up']},
+                                       {row['code'] for row in last_flags if row['is_st']})
+        universe = sorted((candidates | missing_beijing) & set(universe))
+    LOG.info('MINUTE_MODE %s 股票数=%s 原因=%s', report['minute_mode'], len(universe), report['downgrade_reason'])
+    beijing = fetch_minute_rows(args, client, now, cache, days, universe, calibration)
+    manifest_path = store / 'daily_update_manifest.json'
+    saved_days = json.loads(manifest_path.read_text())['days'] if manifest_path.exists() else {}
+    for day in days:
+        codes = daily_codes[day]
+        missing_rows = [row for row in beijing[day] if row['code'] not in codes]
+        with closing(StoreTransaction(store, args.backup_root)) as transaction:
+            if missing_rows:
+                repair_beijing(transaction, day, missing_rows, official)
+                codes.update(row['code'] for row in missing_rows)
+            day_universe = [code for code in universe if (official.get(code, {}).get('listing_date') or day) <= day]
+            coverage = collect_minutes(client, transaction, day, day_universe, names, cache, codes)
+            fetch_xgb(args.xgb_script, [day], transaction, client)
+            minute_manifest = transaction.stage / 'manifests/public' / f'{day}.json'
+            minute_manifest.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(minute_manifest, {'source': SOURCE_VERSION, 'date': str(day), 'coverage': coverage,
+                                         'universe': day_universe})
+            details = report['days'].setdefault(str(day), saved_days.get(str(day), {}))
+            details.update(rows=len(codes), minute=coverage, backup_root=str(transaction.backup_root),
+                           beijing_filled=len(missing_rows), beijing_gap=sum(code not in codes for code in day_universe
+                                                                          if code.endswith('.BJ')))
+            sentiment = stage_progress(transaction, 'minute', day, report, calibration, client, source, started)
+            transaction.commit()
+        LOG.info('MINUTE_PHASE_COMMITTED %s', day)
+        LOG.info('DAY_COMMITTED %s 日线=%s 分钟=%s/%s 缺失=%s；涨停=%s 炸板率=%.6f 最高板=%s 昨日涨停溢价=%s；耗时 %.1f 秒 请求=%s',
+                 day, len(codes), coverage['available'], coverage['pool'], len(coverage['missing']),
+                 sentiment['n_limit_up'], sentiment['broken_rate'], sentiment['max_board'], sentiment['yday_limitup_ret'],
+                 time.monotonic() - started, report['requests'])
+
+
+def run_update_cached(args, client, source, now, cache):
+    started = time.monotonic()
+    store = args.store.resolve()
+    old_rows = latest_rows(store)
+    last_day = max(row['date'] for row in old_rows)
+    stored_days = sorted(pq.read_table(store / 'sentiment.parquet', columns=['date'])['date'].to_pylist())
+    cutoff = now.date() if now.time() >= clock_time(15, 10) else now.date() - timedelta(days=1)
+    with ExitStack() as sessions:
+        daily_days = []
+        if last_day < cutoff:
+            sessions.enter_context(source)
+            calendar = closed_calendar(source, min(BENCHMARK, last_day), now)
+            daily_days = [day for day in calendar if day > last_day]
+            if daily_days and BENCHMARK not in calendar:
+                raise UpdateStopped('公开日历没有基准日 2026-11-20')
+        calendar = stored_days + daily_days
+        minute_last = ac.max(pq.read_table(store / 'minute_index.parquet', columns=['last'])['last']).as_py()
+        backlog = [day for day in calendar[-MINUTE_WINDOW_DAYS:] if BENCHMARK < day <= last_day and
+                   (minute_last is None or day > minute_last) and not (store / 'manifests/public' / f'{day}.json').exists()]
+        minute_days = backlog + daily_days
+        if backlog:
+            LOG.info('MINUTE_RESUME 已有日线、待补分钟 %s', backlog)
+        phases = {'daily': phase_status(daily_days), 'minute': phase_status(minute_days)}
+        if not minute_days:
+            LOG.info('无需更新：store=%s', last_day)
+            return {'last_day': str(last_day), 'days': {}, 'phases': phases, 'unchanged': True}
+        LOG.info('待补日线 %s；待补分钟 %s；最新已有日线 %s', daily_days, minute_days, last_day)
+        baseline = read_day(store, 'daily', BENCHMARK)
+        calibration = load_calibration(store, baseline)
+        official = fetch_official_stocks(client)
+        names = {row['code']: row['name'] for row in pq.read_table(store / 'names.parquet').to_pylist()}
+        universe = sorted(set(names) | set(official) | {row['code'] for row in old_rows})
+        estimate_requests = len(universe) * 2 + math.ceil(len(universe) / 100) + len(minute_days)
+        estimate_seconds = estimate_requests * (1. + client.network_seconds / max(client.requests, 1))
+        LOG.info('ESTIMATE 股票池=%s，腾讯预计请求=%s，按已观察延迟估计 %.1f 分钟；严格串行',
+                 len(universe), estimate_requests, estimate_seconds / 60)
+        policy_path = store / 'minute_policy.json'
+        policy = json.loads(policy_path.read_text()) if policy_path.exists() else {'mode': 'all'}
+        report = {'source': SOURCE_VERSION, 'last_day': str(last_day), 'phases': phases, 'days': {}, 'sentiment': [],
+                  'minute_mode': policy['mode'], 'downgrade_reason': policy.get('reason'),
+                  'estimate_requests': estimate_requests, 'estimate_seconds': estimate_seconds,
+                  'valuation_note': 'Baostock 股/100→手、元/1000→千元；历史 circ_mv 由成交量/换手率推算，total_mv 无可靠源时为空。'}
+        if daily_days:
+            names.update({code: entry['name'] for code, entry in official.items()})
+            by_key = fetch_daily_rows(store, client, source, daily_days, last_day, universe, names, baseline, calibration)
+            additions = prepare_daily_rows(by_key, daily_days, old_rows, last_day, official,
+                                           trading_calendar(store, daily_days))
+            commit_daily_phase(args, client, source, started, daily_days, last_day, additions, names, official, report, calibration)
+    if not calibration.get('daily', {}).get('passed'):
+        raise UpdateStopped('缺少匹配当前基准的日线一致性校验；禁止分钟提交')
+    prior_day = max(day for day in calendar if day < minute_days[0])
+    try:
+        run_minute_phase(args, client, source, started, now, cache, minute_days, prior_day,
+                         universe, names, official, report, calibration)
+    except (UpdateStopped, SourceError, ValueError, KeyError, duckdb.Error, pa.ArrowException) as error:
+        record_minute_failure(store, args.backup_root, error)
+        raise
     LOG.info('COMPLETE 日期=%s 耗时=%.1f秒 请求=%s 日线与分钟报告=%s',
-             last_day, time.monotonic() - started, client.requests + client.xgb_requests + source.requests, store / 'daily_update_report.json')
+             report['last_day'], time.monotonic() - started, report['requests'], store / 'daily_update_report.json')
     return report
 
 
