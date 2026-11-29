@@ -105,7 +105,7 @@ CARGO_NET_OFFLINE=true FUPAN_STORE=/path/to/read-only/store cargo test --test re
 
 ## 本机基准记录（2026-11-25）
 
-真实 store：`/Users/tbwjoker/Projects/Finance/replay/store`，只读。下表为新 Engine 首次请求；缓存命中耗时均为 0.010–0.027 ms。
+真实 store：`<store>`，只读。下表为新 Engine 首次请求；缓存命中耗时均为 0.010–0.027 ms。
 
 | mode / pool | samples | upRate | baseline | 首次 ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -122,4 +122,4 @@ CARGO_NET_OFFLINE=true FUPAN_STORE=/path/to/read-only/store cargo test --test re
 - `CARGO_NET_OFFLINE=true cargo clippy --all-targets -- -D warnings`：通过。
 - `CARGO_NET_OFFLINE=true cargo fmt --check`：通过。
 - `CARGO_NET_OFFLINE=true cargo test`：第 5 节与合成夹具修改后完整通过，43 项通过、3 项真实数据测试默认忽略，无 skip/filter。
-- `CARGO_NET_OFFLINE=true FUPAN_STORE=/Users/tbwjoker/Projects/Finance/replay/store cargo test --test real_store -- --ignored --nocapture --test-threads=1`：3 项通过，含四个分时题池起点的真实行情核对。
+- `CARGO_NET_OFFLINE=true FUPAN_STORE=/path/to/store cargo test --test real_store -- --ignored --nocapture --test-threads=1`：3 项通过，含四个分时题池起点的真实行情核对。

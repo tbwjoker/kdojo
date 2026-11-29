@@ -7,7 +7,7 @@
 - `extras/xgb_limitup.parquet`：每日涨停归因（2019-01 起，部分日期/个股缺失）。列：`date(date), code('600519.SH'), name, first_limit_time(tz Asia/Shanghai), last_limit_time, board(int), change_pct(百分数), stock_reason(可空), plates(JSON 字符串 [{id,name,reason}]), status('ok'|'no_rows'|'no_reason')`。
   **时间语义**：这是事后归因，盘中不可见。回放/盲测中只能在“该交易日收盘之后”展示；盲测中默认只显示题材名（plates.name），原因文字（stock_reason、plate.reason）在揭晓时才显示。
 - `extras/cls_telegraph.parquet`：财联社电报（约 100 个选定交易日的窗口：前一交易日 15:00 → 当日 15:30）。列：`id, ctime(tz), modified_time, title, content, level('A'|'B'|'C'…), category, subjects, stock, window_date(date), window_dates, fetched_at`。**只展示 ctime ≤ 光标时刻的条目**。
-- 样本文件（开发用）：`/Users/tbwjoker/Projects/Finance/data/fetch/out/xgb_limitup.parquet`、`.../cls_telegraph.parquet`（仅几天）。全量数据正在服务器上抓，完成后主控放进 `/Users/tbwjoker/Projects/Finance/replay/store/extras/`。开发时可把样本复制到一个临时 store 副本或直接在测试里用样本路径，**不要改动真实 store 下除 extras/ 外的任何文件**。
+- 样本文件（开发用）：`<fetch>/out/xgb_limitup.parquet`、`.../cls_telegraph.parquet`（仅几天）。全量数据正在服务器上抓，完成后主控放进 `<store>/extras/`。开发时可把样本复制到一个临时 store 副本或直接在测试里用样本路径，**不要改动真实 store 下除 extras/ 外的任何文件**。
 
 ## 后端命令（Codex，src-tauri/）
 

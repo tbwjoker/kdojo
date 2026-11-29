@@ -19,7 +19,7 @@ kdojo/
 
 ## 数据（不进仓库）
 
-- 现成数据仓库（store）：`/Users/tbwjoker/Projects/Finance/replay/store/`，由 `/Users/tbwjoker/Projects/Finance/replay/pipeline/` 构建，格式见该目录 `README.md`“产物与单位”。约 21GB：`daily/<YYYY>.parquet`、`daily_flags/<YYYY>.parquet`、`sentiment.parquet`、`minute/<YYYY-MM>/<code>.parquet`（价格 int32 分）、`minute_index.parquet`、`names.parquet`、`factors.parquet`。日线 2000-04-03 起，分钟 2023-01-03 起。
+- 现成数据仓库（store）：`<store>/`，由 旧版 `replay/pipeline/` 构建，格式见该目录 `README.md`“产物与单位”。约 21GB：`daily/<YYYY>.parquet`、`daily_flags/<YYYY>.parquet`、`sentiment.parquet`、`minute/<YYYY-MM>/<code>.parquet`（价格 int32 分）、`minute_index.parquet`、`names.parquet`、`factors.parquet`。日线 2000-04-03 起，分钟 2023-01-03 起。
 - app 通过设置项 `dataDir` 指向 store（首次运行若未设置：前端显示“选择数据目录”向导）。
 - 用户自己的东西（日志、自选、画线、设置）放在 app 自己的数据目录（Tauri `app_data_dir`）下的 `kdojo.sqlite`，**不写进 store**。
 - 原始数据包和 HuggingFace L2 数据有版权/用途限制，**任何数据文件都不能进 git**。
@@ -60,7 +60,7 @@ kdojo/
 
 ## builder（Python，uv）
 
-把 `/Users/tbwjoker/Projects/Finance/replay/pipeline/` 迁入 `kdojo/builder/`（不复制 `.venv`、日志、数据），去掉写死的本机路径：原始数据目录和 store 目录都由命令行参数给出。保留测试。README 写清楚：开源用户需要自备数据（目录格式），如何构建 store。L2 交叉核对等只对本机有效的验证改为可选。
+把 旧版 `replay/pipeline/` 迁入 `kdojo/builder/`（不复制 `.venv`、日志、数据），去掉写死的本机路径：原始数据目录和 store 目录都由命令行参数给出。保留测试。README 写清楚：开源用户需要自备数据（目录格式），如何构建 store。L2 交叉核对等只对本机有效的验证改为可选。
 
 ## 前端（TradingView 式界面）
 

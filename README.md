@@ -1,7 +1,80 @@
-# Tauri + Preact + Typescript
+# KDojo
 
-This template should help get you started developing with Tauri, Preact and Typescript in Vite.
+A 股复盘与盘感训练桌面软件。它用历史行情把过去的某一天“重新过一遍”：在看不到未来的情况下做判断，揭晓后统计判断对不对，再长期跟踪正确率与信心校准。
 
-## Recommended IDE Setup
+它**不能下单**，不连接任何券商，也不附带任何行情数据。
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+> **项目状态：已结项（2026-11，v0.5）。** 不再开发新功能。结项原因是一次用 KDojo 题库训练 AI 的实验：扣除真实成交约束之后，所有方案都跑不赢被动指数。详见下文“研究结论”与 [docs/FINDINGS.md](docs/FINDINGS.md)。
+
+![总览](docs/guide/img/overview.png)
+
+## 功能
+
+| 模块 | 说明 |
+|---|---|
+| 看图 | 日线 / 分钟 K 线，前后复权，常用指标，画线工具，自选与个股详情 |
+| K 线回放 | 选定日期后逐根推进，光标之后的数据不可见 |
+| 盲测训练 | 日线涨停池、炸板池、全市场池，分时竞价接力与盘中首触 +5% 池。隐藏代码、名称与日期，按 B（看多）/ F（观望）作答 |
+| 情绪周期 | 涨停数、跌停数、炸板率、连板高度、昨日涨停溢价，并配有“5 日升温 / 降温”预判题 |
+| 题材与新闻 | 选股宝涨停原因、财联社电报流（只显示光标时刻之前发出的条目），新闻辨析题 |
+| 统计 | 同批次基线对比、Wilson 置信区间、信心校准曲线、错题本、AI 复盘点评（OpenAI 兼容端点，自填 key） |
+
+使用教程：[docs/guide/README.md](docs/guide/README.md)。
+
+| 盲测 | 揭晓 | 情绪周期 |
+|---|---|---|
+| ![](docs/guide/img/blind.png) | ![](docs/guide/img/blind-reveal.png) | ![](docs/guide/img/sentiment.png) |
+
+## 架构
+
+```text
+builder/      Python（uv）：供应商 ZIP / 公开行情 → parquet store（日线、涨跌停标记、情绪、分钟线）
+src-tauri/    Rust：store 读取、出题、回放引擎、评分统计、本地 SQLite（日志、自选、设置）
+src/          Preact + TypeScript + KLineChart：界面
+docs/         规格（SPEC*.md）、教程、研究结论
+```
+
+- **防前视**：回放与盲测只返回光标时刻之前的数据；事后才知道的信息（如涨停原因）只在当日收盘后或揭晓时显示。
+- **评分**：方向判断以 ±0.5% 为阈值；每批题与同批次“无脑基准”（全看多或全观望）比较，用 Wilson 区间给出 `better` / `unclear` / `worse`。
+- **规模**：日线 2000 年起，分钟线 2023 年起，store 约 21GB。Rust 后端（`src-tauri/tests`）与 builder（`builder/tests`）各有测试。
+
+## 构建与运行
+
+需要 Node.js、Rust stable、Python 3.12+ 与 [uv](https://docs.astral.sh/uv/)。
+
+```sh
+# 1. 构建数据（自备授权数据，格式见 builder/README.md）
+cd builder && uv sync --dev
+uv run replay-build --raw /path/to/raw --store /path/to/store --workers 4
+
+# 2. 运行软件（首次启动会让你选择 store 目录）
+cd .. && npm install
+npm run tauri dev      # 或 npm run tauri build
+```
+
+本仓库不提供任何行情、电报或涨停原因数据。原始数据请自行取得合法授权，不得提交到 git。
+
+## 研究结论（为什么结项）
+
+KDojo 原本是为了练“短线盘感”。最后一次实验（2026-11）把它的题库当作训练场：
+- 一路让大模型按错题本迭代出一份短线手册；
+- 另一路在 2023–2024 年 50 万+ 条日线与分钟样本上训练监督学习模型（线性、GBDT、神经网络）。
+
+两路都在 2025-01 到 2026-10 的封存数据上盲考。结果如下：
+
+1. **KDojo 的纸面高分几乎全部来自“买不到的涨停”。** ML 高置信买入信号里，60%–99% 在可买时点已经封死涨停。只按真正买得进的单子计算，每笔净收益全部为负。
+2. **情绪题的高正确率只是均值回归。** 大模型和 ML 都拿到 90%，但一条零参数规则（“今日涨停数低于近 10 日均值”）在同一批题上也是 90%，而且这种正确率换不成择时收益。
+3. **大模型的错题本在训练集上越改越好，到封存样本外回落到基准水平。** 方向题正确率 54.4%，基准 52.2%；高信心档没有任何超额。
+4. **唯一看上去赚钱的竞价接力，是退市股缺失造成的幸存者偏差。** 补上真实的跌停卖不出、剔除 ST 后，6 个模型在 60bp 成本下全部亏损。
+
+对照基准是同期沪深 300 ETF，年化 +3.27%。在 A 股真实成交规则下（T+1、涨跌停、最低佣金、印花税），没有一套短线方案能跑赢它。完整数字见 [docs/FINDINGS.md](docs/FINDINGS.md)。
+
+### 已知问题
+
+- **v0.5 的评分没有检查可买性。** 日线涨停池以 T0 收盘价计收益，但这个价格实际买不到；分时池在信号后一分钟已封涨停的，也被算作成交。这会让练习者把“追买不到的强势股”误当成好判断。修正办法是：计算收益前按“下一可成交时点是否封板”剔除，涨停池改用 T+1 开盘入场。因项目已结项，这个问题未修复，使用时请注意。
+- 情绪判断由价格推断 ST（`daily_flags.is_st`），并不是官方名单。
+- 供应商数据缺少部分退市股，旧年份的结果存在幸存者偏差。
+
+## 许可
+
+代码仅供学习参考。行情与资讯数据的版权归原提供方所有，本仓库不包含、也不分发这些数据。

@@ -1070,7 +1070,7 @@ def main():
     parser.add_argument('--log-file', type=Path)
     parser.add_argument('--not-before', type=datetime.fromisoformat, help='北京时间开始门槛，ISO 日期时间；等待期间不联网')
     parser.add_argument('--from-vendor', action='store_true', help='从供应商 ZIP 补缺行与空字段，不改已有数值，不联网')
-    parser.add_argument('--raw', type=Path, default=Path('/Users/tbwjoker/Projects/Finance/data/vendor_raw/股票历史数据2000年至今'))
+    parser.add_argument('--raw', type=Path, help='供应商数据根目录（--from-vendor 时必填）')
     args = parser.parse_args()
     if args.not_before is not None and args.not_before.tzinfo is None:
         args.not_before = args.not_before.replace(tzinfo=SHANGHAI)
@@ -1089,6 +1089,8 @@ def main():
             raise UpdateStopped('store 不存在')
         if not args.from_vendor and (args.xgb_script is None or not args.xgb_script.is_file()):
             raise UpdateStopped('选股宝脚本不存在')
+        if args.from_vendor and (args.raw is None or not args.raw.is_dir()):
+            raise UpdateStopped('供应商数据目录不存在（--raw）')
         wait_until(args.not_before)
         started = time.monotonic()
         now = datetime.now(SHANGHAI)
