@@ -4,6 +4,7 @@ import type {
   Bar,
   ChartPeriod,
   JournalAction,
+  JournalOutcome,
   MistakeReview,
   QuizMode,
   QuizPool,
@@ -102,7 +103,7 @@ export interface ReplaySession {
   account: SimAccountState;
 }
 
-export interface BlindStepRecord {
+export interface BlindStepRecord extends Pick<JournalOutcome, 'entryRule' | 'fillable' | 'exitDate'> {
   step: number;
   date: string;
   time?: string;

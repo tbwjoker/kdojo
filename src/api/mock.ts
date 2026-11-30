@@ -1178,6 +1178,7 @@ function seedDefaultJournal(): JournalEntry[] {
       sentimentSnapshot: snap,
       outcome: {
         available: true,
+        ...NO_ENTRY,
         nextDate: ns.date,
         entryPrice: null,
         executionTime: '当日收盘',
@@ -1187,7 +1188,7 @@ function seedDefaultJournal(): JournalEntry[] {
         nextCloseRet: actualPct,
         correct: ns.directionCorrect,
         legacyCorrect: null,
-        scoring: null,
+        scoring: 'v2',
         thresholdPct: null,
         signedRet: null,
       },
@@ -1344,6 +1345,18 @@ function getJournalStorage(): JournalEntry[] {
   return seeded;
 }
 
+const NO_ENTRY = {
+  fillable: null, limitUnknown: false, entryRule: null, entryDate: null, exitDate: null, exitPrice: null,
+};
+
+function atLimit(price: number, limit?: number | null): boolean {
+  return limit != null && Number.isFinite(limit) && price >= limit - 0.005;
+}
+
+function returnPct(exit: number, entry: number): number {
+  return Math.round((exit / entry - 1) * 1e12) / 1e10;
+}
+
 function computeJournalOutcome(entry: JournalEntry): JournalOutcome {
   if (entry.mode === 'news' && entry.outcome) {
     return entry.outcome;
@@ -1351,63 +1364,83 @@ function computeJournalOutcome(entry: JournalEntry): JournalOutcome {
   const store = getStore();
   const rows = store.getDailyRows(entry.code);
   const idx = rows.findIndex((r) => r.date === entry.stepDate);
-  if (idx < 0 || idx + 1 >= rows.length) {
-    return {
-      available: false,
-      nextDate: null,
-      entryPrice: null,
-      executionTime: null,
-      nextOpen: null,
-      nextClose: null,
-      nextOpenRet: null,
-      nextCloseRet: null,
-      correct: null,
-      legacyCorrect: null,
-      scoring: 'v2',
-      thresholdPct: THRESHOLD_PCT,
-      signedRet: null,
-    };
-  }
+  const unavailable: JournalOutcome = {
+    available: false,
+    ...NO_ENTRY,
+    nextDate: null,
+    entryPrice: null,
+    executionTime: null,
+    nextOpen: null,
+    nextClose: null,
+    nextOpenRet: null,
+    nextCloseRet: null,
+    correct: null,
+    legacyCorrect: null,
+    scoring: 'v3',
+    thresholdPct: THRESHOLD_PCT,
+    signedRet: null,
+  };
+  if (idx < 0 || idx + 1 >= rows.length) return unavailable;
   const cur = rows[idx];
   const next = rows[idx + 1];
   let entryPrice = cur.close;
   let executionTime = '15:00';
-  if (entry.mode === 'minute' && entry.stepTime) {
+  const bullish = entry.action === 'buy' || entry.action === 'hold';
+  const checkFill = bullish && (entry.mode === 'daily' || entry.mode === 'minute');
+  let fillable = checkFill ? true : null;
+  let limitUnknown = checkFill && !Number.isFinite(cur.limitUp);
+  let entryRule: JournalOutcome['entryRule'] = 'close';
+  let exit: MockDailyRow | undefined;
+  if (entry.mode === 'minute') {
+    if (!entry.stepTime) return unavailable;
     const minBars = store.getDayMinuteBars(entry.code, entry.stepDate);
     const targetMs = shanghaiToMs(entry.stepDate, entry.stepTime);
-    const mIdx = minBars.findIndex((b) => b.t >= targetMs);
-    if (mIdx >= 0) {
-      const fillBar = minBars[Math.min(minBars.length - 1, mIdx + 1)];
-      entryPrice = fillBar.open;
-      executionTime = `${entry.stepTime} +1m`;
+    const expected = entry.stepTime === '11:30' ? shanghaiToMs(entry.stepDate, '13:01') : targetMs + 60_000;
+    const fillBar = minBars.find((bar) => bar.t === expected);
+    if (!fillBar) return unavailable;
+    entryPrice = fillBar.open;
+    executionTime = new Date(expected + 8 * 3600_000).toISOString().slice(11, 16);
+    entryRule = 'next_minute_open';
+    if (checkFill && atLimit(entryPrice, cur.limitUp)) fillable = false;
+  } else if (checkFill && atLimit(cur.close, cur.limitUp)) {
+    if (!rows[idx + 2]) return unavailable;
+    limitUnknown = !Number.isFinite(next.limitUp);
+    if (atLimit(next.open, next.limitUp)) fillable = false;
+    else {
+      entryPrice = next.open;
+      executionTime = '次日开盘';
+      entryRule = 'deferred_open';
+      exit = rows[idx + 2];
     }
   } else if (entry.mode === 'free') {
     entryPrice = next.open;
+    entryRule = null;
     executionTime = '次日开盘';
   }
 
-  const nextOpenRet = round2(((next.open - entryPrice) / entryPrice) * 100);
-  const nextCloseRet = round2(((next.close - entryPrice) / entryPrice) * 100);
-  const evalRet = entry.mode === 'minute' ? nextOpenRet : nextCloseRet;
-  const bullish = entry.action === 'buy' || entry.action === 'hold';
+  const nextOpenRet = returnPct(next.open, entryPrice);
+  const nextCloseRet = returnPct(next.close, entryPrice);
+  const evalRet = exit ? returnPct(exit.open, entryPrice) : entry.mode === 'minute' ? nextOpenRet : nextCloseRet;
   const correct = bullish ? evalRet > THRESHOLD_PCT : evalRet <= THRESHOLD_PCT;
   const legacyCorrect = bullish ? evalRet > 0 : evalRet <= 0;
-  const signedRet = round2(bullish ? evalRet : -evalRet);
+  const signedRet = bullish ? evalRet : -evalRet;
 
   return {
     available: true,
+    fillable, limitUnknown, entryRule: fillable === false ? 'unfilled' : entryRule,
+    entryDate: exit ? next.date : null, exitDate: exit?.date ?? null, exitPrice: exit?.open ?? null,
     nextDate: next.date,
-    entryPrice,
+    entryPrice: fillable === false ? null : entryPrice,
     executionTime,
     nextOpen: next.open,
     nextClose: next.close,
     nextOpenRet,
     nextCloseRet,
-    correct,
-    legacyCorrect,
-    scoring: 'v2',
+    correct: fillable === false ? null : correct,
+    legacyCorrect: fillable === false ? null : legacyCorrect,
+    scoring: 'v3',
     thresholdPct: THRESHOLD_PCT,
-    signedRet,
+    signedRet: fillable === false ? null : signedRet,
   };
 }
 
@@ -1533,12 +1566,14 @@ function wilson95(correct: number, total: number): [number, number] {
 
 function makeBucket(items: JournalEntry[]): StatBucket {
   const count = items.length;
+  const unfilled = items.filter((entry) => entry.outcome?.fillable === false).length;
   const evaluatedItems = items.filter((e) => e.outcome?.available && e.outcome.correct !== null);
   const evaluated = evaluatedItems.length;
   const correct = evaluatedItems.filter((e) => e.outcome?.correct === true).length;
   if (evaluated === 0) {
     return {
       count,
+      unfilled,
       evaluated: 0,
       correct: 0,
       accuracy: null,
@@ -1566,11 +1601,11 @@ function makeBucket(items: JournalEntry[]): StatBucket {
   for (const e of evaluatedItems) {
     const out = e.outcome!;
     if (e.mode === 'news') continue;
-    const evalRet = e.mode === 'minute' ? out.nextOpenRet : out.nextCloseRet;
-    if (evalRet === null || evalRet === undefined || out.signedRet == null) continue;
+    if (out.signedRet == null) continue;
+    const bullish = e.action === 'buy' || e.action === 'hold';
+    const evalRet = bullish ? out.signedRet : -out.signedRet;
     comparisons++;
     if (evalRet > THRESHOLD_PCT) bullHits++;
-    const bullish = e.action === 'buy' || e.action === 'hold';
     signedRetSum += out.signedRet;
     if (bullish) {
       bullRetSum += evalRet - BULL_TX_COST_PCT;
@@ -1583,6 +1618,7 @@ function makeBucket(items: JournalEntry[]): StatBucket {
   if (comparisons !== evaluated) {
     return {
       count,
+      unfilled,
       evaluated,
       correct,
       accuracy,
@@ -1616,6 +1652,7 @@ function makeBucket(items: JournalEntry[]): StatBucket {
 
   return {
     count,
+    unfilled,
     evaluated,
     correct,
     accuracy,
@@ -2362,6 +2399,7 @@ export const mockApi = {
       sentimentSnapshot: snap,
       outcome: {
         available: true,
+        ...NO_ENTRY,
         nextDate: quiz.date,
         entryPrice: bars[0]?.open ?? null,
         executionTime: '当日收盘',
@@ -2371,7 +2409,7 @@ export const mockApi = {
         nextCloseRet: quiz.scenario.actualPct,
         correct: directionCorrect,
         legacyCorrect: null,
-        scoring: null,
+        scoring: 'v2',
         thresholdPct: null,
         signedRet: null,
       },
@@ -2555,38 +2593,13 @@ export const mockApi = {
     const cached = poolBaselineCache.get(cacheKey);
     if (cached) return cached;
 
-    // Realistic full-market A-share historical base rates (comparative return > +0.5%)
-    // so mock demos mirror real ~45%–55% natural pool baselines instead of synthetic 20-stock artifacts.
-    const REALISTIC_MOCK_BASELINES: Record<string, { samples: number; upRate: number }> = {
-      'daily:all': { samples: 186420, upRate: 0.458 },
-      'daily:limitup': { samples: 41850, upRate: 0.526 },
-      'daily:broken': { samples: 15940, upRate: 0.452 },
-      'daily:first_board': { samples: 27620, upRate: 0.514 },
-      'daily:board2plus': { samples: 14230, upRate: 0.542 },
-      'minute:all': { samples: 178600, upRate: 0.464 },
-      'minute:surge5': { samples: 31480, upRate: 0.472 },
-      'minute:relay': { samples: 26390, upRate: 0.518 },
-      'minute:relay_surge': { samples: 10860, upRate: 0.534 },
-    };
-
-    const preset = REALISTIC_MOCK_BASELINES[cacheKey];
-    if (preset) {
-      const result: PoolBaseline = {
-        samples: preset.samples,
-        upRate: preset.upRate,
-        baseline: Math.max(preset.upRate, 1 - preset.upRate),
-      };
-      poolBaselineCache.set(cacheKey, result);
-      return result;
-    }
-
     const store = getStore();
     let samples = 0;
     let upCount = 0;
 
     for (const stock of MOCK_STOCKS) {
       const rows = store.getDailyRows(stock.code);
-      for (let i = 1; i < rows.length - 1; i++) {
+      for (let i = 0; i < rows.length - 1; i++) {
         const prev = rows[i - 1];
         const cur = rows[i];
         const next = rows[i + 1];
@@ -2604,11 +2617,11 @@ export const mockApi = {
         else if (pool === 'relay_surge') match = Boolean(prev?.isLimitUp && reached5);
 
         if (!match) continue;
+        if (mode === 'minute' && cur.date < store.minuteStartDate) continue;
+        const sealed = atLimit(cur.close, cur.limitUp);
+        if (sealed && (mode === 'minute' || !rows[i + 2] || atLimit(next.open, next.limitUp))) continue;
         samples++;
-        const retPct =
-          mode === 'minute'
-            ? ((next.open - cur.close) / cur.close) * 100
-            : ((next.close - cur.close) / cur.close) * 100;
+        const retPct = sealed ? returnPct(rows[i + 2].open, next.open) : returnPct(mode === 'minute' ? next.open : next.close, cur.close);
         if (retPct > THRESHOLD_PCT) upCount++;
       }
     }
@@ -2683,6 +2696,7 @@ export const mockApi = {
     const byMonth: Record<string, StatBucket> = {};
 
     const modeGroups: Record<string, JournalEntry[]> = {};
+    const scoringGroups: Record<string, JournalEntry[]> = {};
     const actionGroups: Record<string, JournalEntry[]> = {};
     const sentGroups: Record<string, JournalEntry[]> = {};
     const confGroups: Record<string, JournalEntry[]> = {};
@@ -2696,6 +2710,7 @@ export const mockApi = {
 
     for (const e of list) {
       (modeGroups[e.mode] ??= []).push(e);
+      (scoringGroups[e.outcome?.scoring ?? '旧版'] ??= []).push(e);
       (actionGroups[e.action] ??= []).push(e);
       const lu = e.sentimentSnapshot?.nLimitUp;
       const tier =
@@ -2764,6 +2779,7 @@ export const mockApi = {
 
     return {
       total: makeBucket(list),
+      byScoring: Object.fromEntries(Object.entries(scoringGroups).map(([version, items]) => [version, makeBucket(items)])),
       assessment,
       byMode,
       byAction,

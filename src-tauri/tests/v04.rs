@@ -796,5 +796,5 @@ fn coach_marks_each_small_group_and_only_counts_selected_entries() {
     ] {
         assert!(prompt.contains(&format!("- {label}")));
     }
-    assert!(prompt.contains("v2，看多需比较收益 > 0.5% 才正确"));
+    assert!(prompt.contains("v3，看多需比较收益 > 0.5% 才正确"));
 }

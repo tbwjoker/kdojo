@@ -80,9 +80,9 @@ function StatGroupCard({
               <div class="bar-head">
                 <span class="text-secondary">{labelFn(key)}</span>
                 <span class="num">
-                  <b class={pct >= 50 ? 'text-up' : 'text-down'}>{pct.toFixed(1)}%</b>{' '}
+                  <b class={pct >= 50 ? 'text-up' : 'text-down'}>{b.evaluated ? `${pct.toFixed(1)}%` : '--'}</b>{' '}
                   <span class="text-muted">
-                    ({b.correct}/{b.evaluated || b.count})
+                    ({b.correct}/{b.evaluated})
                   </span>
                 </span>
               </div>
@@ -292,7 +292,7 @@ export function BottomPanel({
                     <th>操作</th>
                     <th>信心</th>
                     <th>情绪快照</th>
-                    <th>次日结果</th>
+                    <th>判断结果</th>
                     <th>备注</th>
                     <th class="td-right" />
                   </tr>
@@ -300,7 +300,7 @@ export function BottomPanel({
                 <tbody>
                   {filtered.map((e) => {
                     const ret =
-                      e.mode === 'minute'
+                      e.outcome?.entryRule === 'deferred_open' ? e.outcome.signedRet : e.mode === 'minute'
                         ? e.outcome?.nextOpenRet ?? e.outcome?.nextCloseRet
                         : e.outcome?.nextCloseRet;
                     return (
@@ -358,7 +358,7 @@ export function BottomPanel({
                           )}
                         </td>
                         <td>
-                          {e.outcome?.available ? (
+                          {e.outcome?.fillable === false ? <span>未成交（涨停买不到）</span> : e.outcome?.available ? (
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                               <b class={pctColorClass(ret)}>{formatPct(ret)}</b>
                               {e.outcome.correct === true && (
@@ -420,6 +420,7 @@ export function BottomPanel({
                 <span class="text-secondary">
                   已评估 <b class="text-bright">{stats?.total.evaluated ?? 0}</b>
                 </span>
+                <span>未成交 {stats?.total.unfilled ?? 0} 笔</span>
                 <span class="text-secondary">
                   正确数 <b class="text-up">{stats?.total.correct ?? 0}</b>
                 </span>

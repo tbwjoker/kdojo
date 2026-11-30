@@ -319,6 +319,12 @@ export interface JournalEntryInput {
 
 export interface JournalOutcome {
   available: boolean;
+  fillable?: boolean | null;
+  limitUnknown?: boolean;
+  entryRule?: 'close' | 'deferred_open' | 'next_minute_open' | 'unfilled' | null;
+  entryDate?: string | null;
+  exitDate?: string | null;
+  exitPrice?: number | null;
   nextDate: string | null;
   entryPrice: number | null;
   executionTime: string | null;
@@ -347,6 +353,7 @@ export interface JournalEntry extends JournalEntryInput {
 
 export interface StatBucket {
   count: number;
+  unfilled?: number;
   evaluated: number;
   correct: number;
   accuracy: number | null; // 0..1 (null when evaluated === 0)
@@ -378,6 +385,7 @@ export interface JournalStatsParams {
 
 export interface JournalStats {
   total: StatBucket;
+  byScoring?: Record<string, StatBucket>;
   assessment?: StatsAssessment;
   byMode: Record<string, StatBucket>;
   byAction: Record<string, StatBucket>;

@@ -285,7 +285,7 @@ export function formatThresholdRule(thresholdPct?: number | null): string {
   const th = typeof thresholdPct === 'number' && !Number.isNaN(thresholdPct)
     ? thresholdPct
     : DEFAULT_THRESHOLD_PCT;
-  return `看多需次日涨超 ${th}% 才算对`;
+  return `看多需评分区间涨超 ${th}% 才算对`;
 }
 
 export function formatScoringDiffNote(params?: {

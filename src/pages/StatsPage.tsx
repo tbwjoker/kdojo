@@ -677,7 +677,7 @@ export function StatsPage({
                 </div>
 
                 <div class="true-skill-metric">
-                  <div class="metric-lbl">平均判断收益（方向×次日涨跌幅）</div>
+                  <div class="metric-lbl">平均判断收益（方向×评分区间涨跌幅）</div>
                   <div class={`metric-val ${pctColorClass(comprehensive?.avgSignedRet)}`}>
                     {formatPct(comprehensive?.avgSignedRet)}
                   </div>
@@ -760,9 +760,9 @@ export function StatsPage({
                     <span
                       class="text-muted"
                       style={{ fontSize: '10px' }}
-                      {...tip('平均判断收益（方向×次日涨跌幅）', undefined, 'top')}
+                      {...tip('平均判断收益（方向×评分区间涨跌幅）', undefined, 'top')}
                     >
-                      方向×次日涨跌幅{' '}
+                      平均判断收益{' '}
                       <b class={pctColorClass(special?.avgSignedRet)}>
                         {formatPct(special?.avgSignedRet)}
                       </b>
@@ -781,6 +781,8 @@ export function StatsPage({
                     <div class="text-muted" style={{ fontSize: '11px', marginTop: '2px' }}>
                       总计 {stats?.total.count ?? 0} 笔记录（已评 {stats?.total.evaluated ?? 0} 笔，正确{' '}
                       {stats?.total.correct ?? 0} 笔）
+                      {' · '}未成交 {stats?.total.unfilled ?? 0} 笔（涨停买不到，不计分）
+                      <div>交易判断按 v3 读取时重算：{stats?.byScoring?.v3?.count ?? 0} 笔；新闻沿用原评分。</div>
                     </div>
                   </div>
                   <span class="badge badge-muted num">
@@ -1068,7 +1070,7 @@ export function StatsPage({
                             {formatPct(e.outcome?.nextCloseRet)}
                           </td>
                           <td>
-                            {e.outcome?.correct === true ? (
+                            {e.outcome?.fillable === false ? <span class="text-muted">未成交（纸面涨跌）</span> : e.outcome?.correct === true ? (
                               <span class="badge badge-up">
                                 <Check size={10} strokeWidth={2.4} />
                                 正确

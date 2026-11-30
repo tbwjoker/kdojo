@@ -212,6 +212,12 @@ pub struct StoredEntry {
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
     pub available: bool,
+    pub fillable: Option<bool>,
+    pub limit_unknown: bool,
+    pub entry_rule: Option<&'static str>,
+    pub entry_date: Option<String>,
+    pub exit_date: Option<String>,
+    pub exit_price: Option<f64>,
     pub next_date: Option<String>,
     pub entry_price: Option<f64>,
     pub execution_time: Option<String>,
@@ -230,6 +236,12 @@ impl Outcome {
     pub fn unavailable() -> Self {
         Self {
             available: false,
+            fillable: None,
+            limit_unknown: false,
+            entry_rule: None,
+            entry_date: None,
+            exit_date: None,
+            exit_price: None,
             next_date: None,
             entry_price: None,
             execution_time: None,
@@ -239,7 +251,7 @@ impl Outcome {
             next_close_ret: None,
             correct: None,
             legacy_correct: None,
-            scoring: "v2",
+            scoring: "v3",
             threshold_pct: Some(crate::engine::THRESHOLD_PCT),
             signed_ret: None,
         }
@@ -260,6 +272,7 @@ pub struct JournalEntry {
 #[serde(rename_all = "camelCase")]
 pub struct Counts {
     pub count: usize,
+    pub unfilled: usize,
     pub evaluated: usize,
     pub correct: usize,
     pub accuracy: Option<f64>,
@@ -287,7 +300,11 @@ pub struct Counts {
 impl Counts {
     pub fn add(&mut self, outcome: &Outcome, action: &str, mode: &str) {
         self.count += 1;
-        if !outcome.available {
+        if outcome.fillable == Some(false) {
+            self.unfilled += 1;
+            return;
+        }
+        if !outcome.available || outcome.correct.is_none() {
             return;
         }
         self.evaluated += 1;
@@ -297,18 +314,19 @@ impl Counts {
         let (low, high) = wilson_interval(self.correct, self.evaluated);
         self.ci_low = Some(low);
         self.ci_high = Some(high);
-        let comparison = if mode == "minute" {
-            outcome.next_open_ret
-        } else {
-            outcome.next_close_ret
+        let comparison = match (outcome.entry_rule, mode) {
+            (Some("deferred_open"), _) => outcome.signed_ret,
+            (_, "minute") => outcome.next_open_ret,
+            _ => outcome.next_close_ret,
         };
         if mode != "news"
             && let (Some(comparison), Some(signed)) = (comparison, outcome.signed_ret)
         {
+            let bullish = matches!(action, "buy" | "hold");
             self.comparisons += 1;
             self.up += usize::from(comparison > crate::engine::THRESHOLD_PCT);
             self.signed_sum += signed;
-            if matches!(action, "buy" | "hold") {
+            if bullish {
                 self.bull_count += 1;
                 self.bull_sum += comparison;
             }
@@ -371,6 +389,7 @@ pub struct Assessment {
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
     pub total: Counts,
+    pub by_scoring: BTreeMap<String, Counts>,
     pub assessment: Assessment,
     pub by_mode: BTreeMap<String, Counts>,
     pub by_action: BTreeMap<String, Counts>,

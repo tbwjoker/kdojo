@@ -105,6 +105,8 @@ export function JournalDetailModal({
               <div style={{ marginTop: '4px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 {loading && !outcome ? (
                   <div class="kd-skeleton" style={{ width: '76px', height: '18px' }} />
+                ) : outcome?.fillable === false ? (
+                  <span class="badge badge-muted">未成交（涨停买不到），次日涨跌仅为纸面值</span>
                 ) : outcome?.correct === true ? (
                   <span class="badge badge-up">
                     <Check size={10} strokeWidth={2.4} />
@@ -129,6 +131,8 @@ export function JournalDetailModal({
                   {scoringDiffNote}
                 </div>
               )}
+              {outcome?.entryRule === 'deferred_open' && <div>顺延至次日开盘买入、T+2 开盘卖出<br />{outcome.entryDate} 买入 {formatPrice(outcome.entryPrice)} → {outcome.exitDate} 卖出 {formatPrice(outcome.exitPrice)}</div>}
+              {outcome?.limitUnknown && <div class="text-muted">缺少涨停价，按可成交处理</div>}
             </div>
             <div class="kv-card">
               <div class="kv-label">参考成交价 ({outcome?.executionTime ?? '--'})</div>

@@ -428,6 +428,7 @@ export function ReplayBar({
     const isDaily = blind.mode === 'daily';
     const isFinished = blind.revealed || blind.stepIdx >= blind.maxSteps;
     const lastRec = blind.records.length > 0 ? blind.records[blind.records.length - 1] : null;
+    const awaitingExit = !blind.revealed && lastRec?.exitDate && blind.cursorDate < lastRec.exitDate;
     const summary = getAccountSummary(blind.account, blind.lastClose, blind.cursorDate);
 
     const submitBlindAction = (action: JournalAction) => {
@@ -571,17 +572,19 @@ export function ReplayBar({
               >
                 {lastRec.action === 'skip' ? '跳过' : ACTION_LABELS[lastRec.action]}
               </span>
-              {lastRec.nextCloseRet !== null && (
+              {lastRec.fillable === false ? <span>未成交（涨停买不到）</span> : lastRec.entryRule === 'deferred_open' ? (
+                <span>顺延至次日开盘买入、T+2 开盘卖出：{awaitingExit ? '待评估' : formatPct(lastRec.signedRet)}</span>
+              ) : lastRec.nextCloseRet !== null && (
                 <span class={`num ${pctColorClass(lastRec.nextCloseRet)}`} style={{ fontWeight: 600 }}>
                   {formatPct(lastRec.nextCloseRet)}
                 </span>
               )}
-              {lastRec.correct === true && (
+              {!awaitingExit && lastRec.correct === true && (
                 <span class="badge badge-up">
                   <Check size={10} strokeWidth={2.4} />对
                 </span>
               )}
-              {lastRec.correct === false && (
+              {!awaitingExit && lastRec.correct === false && (
                 <span class="badge badge-down">
                   <X size={10} strokeWidth={2.4} />错
                 </span>

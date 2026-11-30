@@ -64,7 +64,7 @@ fn returns_costs_threshold_and_unavailable_samples() {
     assert_eq!(bears.avg_bull_ret, None);
     let mut empty = Counts::default();
     assert_eq!(Outcome::unavailable().legacy_correct, None);
-    assert_eq!(Outcome::unavailable().scoring, "v2");
+    assert_eq!(Outcome::unavailable().scoring, "v3");
     empty.add(&Outcome::unavailable(), "buy", "minute");
     let value = serde_json::to_value(empty).unwrap();
     for field in [

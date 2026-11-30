@@ -196,7 +196,7 @@ export function MistakeBookPanel({
               const isOverdue = dueDiff > 0;
               const isDueToday = dueDiff === 0;
               const ret =
-                m.mode === 'minute'
+                m.outcome?.entryRule === 'deferred_open' ? m.outcome.signedRet : m.mode === 'minute'
                   ? m.outcome?.nextOpenRet ?? m.outcome?.nextCloseRet
                   : m.outcome?.nextCloseRet;
 

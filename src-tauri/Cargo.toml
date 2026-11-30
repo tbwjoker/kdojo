@@ -1,6 +1,6 @@
 [package]
 name = "kdojo"
-version = "0.1.0"
+version = "0.6.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -44,6 +44,9 @@ rand = "0.9"
 [dev-dependencies]
 tempfile = "3"
 
+[profile.dev.package.libduckdb-sys]
+opt-level = 1
+debug = false
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

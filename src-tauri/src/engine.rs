@@ -11,6 +11,15 @@ use std::sync::Arc;
 pub type Result<T> = std::result::Result<T, String>;
 
 pub const THRESHOLD_PCT: f64 = 0.5;
+const LIMIT_TOLERANCE: f64 = 0.005;
+
+fn at_limit(price: f64, limit: Option<f64>) -> bool {
+    limit.is_some_and(|limit| price >= limit - LIMIT_TOLERANCE)
+}
+
+fn return_pct(exit: f64, entry: f64) -> f64 {
+    ((exit / entry - 1.) * 1e12).round() / 1e10
+}
 
 pub(crate) fn legacy_minute_pool(pool: &str) -> bool {
     matches!(pool, "limitup" | "broken" | "first_board" | "board2plus")
@@ -150,12 +159,12 @@ impl Engine {
             return Err("数据目录结构不完整：需要 daily/、daily_flags/、sentiment.parquet 和 factors.parquet".into());
         }
         let config = duckdb::Config::default()
-            .threads(2)
+            .threads(4)
             .map_err(data_error)?
             .enable_autoload_extension(false)
             .map_err(data_error)?;
         let connection = Connection::open_in_memory_with_flags(config).map_err(data_error)?;
-        connection.execute_batch("SET enable_progress_bar=false; SET enable_object_cache=true; SET temp_directory='';").map_err(data_error)?;
+        connection.execute_batch("SET memory_limit='3GB'; SET enable_progress_bar=false; SET enable_object_cache=true; SET temp_directory='';").map_err(data_error)?;
         for (name, pattern) in [
             ("daily", "daily/*.parquet"),
             ("flags", "daily_flags/*.parquet"),
@@ -550,6 +559,19 @@ impl Engine {
         Ok(selected)
     }
 
+    fn minute_open(&self, code: &str, date: &str, time: &str) -> Result<Option<f64>> {
+        let path = self
+            .store
+            .join("minute")
+            .join(&date[..7])
+            .join(format!("{code}.parquet"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        self.connection.query_row("SELECT first(open_cents)/100.0 FROM read_parquet(?) WHERE datetime=CAST(? AS TIMESTAMP)",
+            params![path.to_string_lossy(),format!("{date} {time}:00")], |row| finite(row, 0)).map_err(data_error)
+    }
+
     pub fn bars(
         &mut self,
         code: &str,
@@ -916,87 +938,113 @@ impl Engine {
         if let Some(baseline) = self.baseline_cache.get(&key) {
             return Ok(baseline.clone());
         }
-        let daily_filter = if mode == "daily" {
-            let mut codes: Vec<_> = self.symbols.keys().collect();
-            codes.shuffle(&mut StdRng::seed_from_u64(5));
-            codes.truncate(128);
-            format!(
-                "code IN ({})",
-                codes
-                    .into_iter()
-                    .map(|code| format!("'{code}'"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
+        let (samples, up) = if mode == "daily" {
+            self.daily_baseline_counts(pool, condition)?
         } else {
-            let Some(range) = &self.meta.minute_range else {
-                let result = PoolBaseline {
-                    samples: 0,
-                    up_rate: None,
-                    baseline: None,
-                };
-                self.baseline_cache.insert(key, result.clone());
-                return Ok(result);
-            };
-            let last = self
-                .sentiments
-                .range((
-                    std::ops::Bound::Excluded(range[1].clone()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next()
-                .map_or(&range[1], |(date, _)| date);
-            format!("date BETWEEN DATE '{}' AND DATE '{last}'", range[0])
+            self.minute_baseline_counts(pool)?
         };
-        let next_price = if mode == "minute" { "open" } else { "close" };
-        let flags_join = if mode == "daily" && pool != "all" {
-            format!(
-                "JOIN (SELECT DISTINCT code,date FROM flags WHERE {daily_filter} AND {condition}) selected ON selected.code=current.code AND selected.date=current.date"
-            )
-        } else if matches!(pool, "relay" | "relay_surge") {
-            "JOIN (SELECT DISTINCT code,date FROM flags WHERE is_limit_up) previous ON previous.code=current.code AND previous.date=calendar.previous_date".into()
-        } else {
-            String::new()
+        let up_rate = (samples > 0).then(|| up as f64 / samples as f64);
+        let result = PoolBaseline {
+            samples,
+            up_rate,
+            baseline: up_rate.map(|rate| rate.max(1. - rate)),
         };
-        let minute_join = if mode == "minute" {
-            "SEMI JOIN minute_index metadata ON current.code=metadata.code AND date_trunc('month',current.date)=CAST(metadata.month||'-01' AS DATE) AND current.date BETWEEN metadata.first AND metadata.last"
-        } else {
-            ""
+        self.baseline_cache.insert(key, result.clone());
+        Ok(result)
+    }
+
+    fn daily_baseline_counts(&self, pool: &str, condition: &str) -> Result<(usize, usize)> {
+        let mut codes: Vec<_> = self.symbols.keys().collect();
+        codes.shuffle(&mut StdRng::seed_from_u64(5));
+        codes.truncate(128);
+        let codes = codes
+            .into_iter()
+            .map(|code| format!("'{code}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let daily_filter = format!("code IN ({codes})");
+        let selected = if pool == "all" { "true" } else { "selected" };
+        let eligible = format!("WITH calendar AS (SELECT date,lead(date) OVER dates AS next_date,lead(date,2) OVER dates AS exit_date
+                         FROM sentiment WINDOW dates AS (ORDER BY date)),
+                     records AS (SELECT code,date,first(open) AS open,first(close) AS close FROM daily WHERE {daily_filter} GROUP BY code,date),
+                     limits AS (SELECT code,date,first(limit_up) AS limit_up,bool_or({condition}) AS selected
+                         FROM flags WHERE {daily_filter} GROUP BY code,date),
+                     sequenced AS (SELECT *,lead(date) OVER history AS following_date,lead(close) OVER history AS next_close,
+                         lead(open) OVER history AS next_open,lead(limit_up) OVER history AS next_limit,
+                         lead(date,2) OVER history AS second_date,lead(open,2) OVER history AS second_open,
+                         coalesce(isfinite(limit_up) AND close>=limit_up-{LIMIT_TOLERANCE},false) AS sealed
+                         FROM records LEFT JOIN limits USING(code,date) WINDOW history AS (PARTITION BY code ORDER BY date))
+                     SELECT CASE WHEN sealed THEN next_open ELSE close END AS entry,
+                         CASE WHEN sealed THEN second_open ELSE next_close END AS exit
+                     FROM sequenced JOIN calendar USING(date) WHERE {selected} AND following_date=next_date
+                         AND isfinite(close) AND close>0 AND (NOT sealed OR (second_date=exit_date
+                         AND NOT coalesce(isfinite(next_limit) AND next_open>=next_limit-{LIMIT_TOLERANCE},false)))");
+        self.baseline_counts(
+            &eligible,
+            "USING SAMPLE reservoir(200000 ROWS) REPEATABLE (5)",
+        )
+    }
+
+    fn minute_baseline_counts(&self, pool: &str) -> Result<(usize, usize)> {
+        let Some(range) = &self.meta.minute_range else {
+            return Ok((0, 0));
         };
-        let surge_filter = if matches!(pool, "surge5" | "relay_surge") {
+        // 分时池没有统一光标，以当日收盘近似成交价，并剔除该时点已封板的样本。
+        let surge = if matches!(pool, "surge5" | "relay_surge") {
             "AND current.pre_close>0 AND current.high>=current.pre_close*1.05"
         } else {
             ""
         };
-        let sample = if mode == "daily" {
-            "USING SAMPLE reservoir(200000 ROWS) REPEATABLE (5)"
-        } else {
-            ""
-        };
+        let mut total = (0, 0);
+        for year in day(&range[0])?.year()..=day(&range[1])?.year() {
+            let start = format!("{year}-01-01").max(range[0].clone());
+            let end = format!("{year}-12-31").min(range[1].clone());
+            let previous = self
+                .sentiments
+                .range(..start.clone())
+                .next_back()
+                .map_or(&start, |(date, _)| date);
+            let next = self
+                .sentiments
+                .range((
+                    std::ops::Bound::Excluded(end.clone()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map_or(&end, |(date, _)| date);
+            let relay = if matches!(pool, "relay" | "relay_surge") {
+                format!(
+                    "SEMI JOIN flags previous ON previous.code=current.code AND previous.date=calendar.previous_date AND previous.is_limit_up AND previous.date BETWEEN DATE '{previous}' AND DATE '{end}'"
+                )
+            } else {
+                String::new()
+            };
+            let dates = format!("BETWEEN DATE '{start}' AND DATE '{end}'");
+            let eligible = format!("WITH calendar AS (SELECT date,lag(date) OVER dates AS previous_date,lead(date) OVER dates AS next_date,
+                         strftime(date,'%Y-%m') AS month FROM sentiment WINDOW dates AS (ORDER BY date))
+                     SELECT first(current.close) AS entry,first(following.open) AS exit FROM daily current JOIN calendar USING(date)
+                     JOIN daily following ON following.code=current.code AND following.date=calendar.next_date
+                     SEMI JOIN minute_index metadata ON current.code=metadata.code AND calendar.month=metadata.month
+                         AND current.date BETWEEN metadata.first AND metadata.last {relay}
+                     ANTI JOIN flags limits ON current.code=limits.code AND current.date=limits.date AND limits.date {dates} AND isfinite(limits.limit_up)
+                         AND current.close>=limits.limit_up-{LIMIT_TOLERANCE}
+                     WHERE current.date {dates} AND following.date BETWEEN DATE '{start}' AND DATE '{next}' {surge} GROUP BY current.code,current.date");
+            let (samples, up) = self.baseline_counts(&eligible, "")?;
+            total.0 += samples;
+            total.1 += up;
+        }
+        Ok(total)
+    }
+
+    fn baseline_counts(&self, eligible: &str, sample: &str) -> Result<(usize, usize)> {
         let sql = format!(
-            "WITH calendar AS (SELECT date,lag(date) OVER(ORDER BY date) AS previous_date,lead(date) OVER(ORDER BY date) AS next_date FROM sentiment), records AS (SELECT code,date,first(close) AS close,first({next_price}) AS price,first(high) AS high,first(pre_close) AS pre_close FROM daily WHERE {daily_filter} GROUP BY code,date), sequenced AS (SELECT *,lead(date) OVER history AS following_date,lead(price) OVER history AS following_price FROM records WINDOW history AS (PARTITION BY code ORDER BY date)), eligible AS (SELECT round((current.following_price/current.close-1)*100,10) AS comparison FROM sequenced current JOIN calendar ON calendar.date=current.date AND calendar.next_date=current.following_date {flags_join} {minute_join} WHERE current.close>0 AND isfinite(current.close) AND current.following_price>0 AND isfinite(current.following_price) {surge_filter}), sampled AS (SELECT * FROM eligible {sample}) SELECT count(*),avg(CASE WHEN comparison>{THRESHOLD_PCT} THEN 1.0 ELSE 0.0 END) FROM sampled"
+            "WITH eligible AS ({eligible}),
+             valid AS (SELECT round((exit/entry-1)*100,10) AS comparison FROM eligible WHERE entry>0 AND exit>0 AND isfinite(entry) AND isfinite(exit)),
+             sampled AS (SELECT * FROM valid {sample}) SELECT count(*),count(*) FILTER (WHERE comparison>{THRESHOLD_PCT}) FROM sampled"
         );
         self.connection
-            .execute_batch("SET threads=8")
-            .map_err(data_error)?;
-        let result = self
-            .connection
-            .query_row(&sql, [], |row| {
-                let samples = row.get::<_, usize>(0)?;
-                let up_rate = finite(row, 1)?;
-                Ok(PoolBaseline {
-                    samples,
-                    up_rate,
-                    baseline: up_rate.map(|rate| rate.max(1. - rate)),
-                })
-            })
-            .map_err(data_error);
-        self.connection
-            .execute_batch("SET threads=2")
-            .map_err(data_error)?;
-        let result = result?;
-        self.baseline_cache.insert(key, result.clone());
-        Ok(result)
+            .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(data_error)
     }
 
     pub fn validate_entry(&mut self, entry: &JournalInput) -> Result<()> {
@@ -1040,12 +1088,9 @@ impl Engine {
             if time.len() != 5 || NaiveTime::parse_from_str(time, "%H:%M").is_err() {
                 return Err("分钟时间格式应为 HH:MM".into());
             }
-            if !self
-                .minute_day(&entry.code, &entry.step_date)?
-                .iter()
-                .any(|bar| {
-                    local(bar.t).is_ok_and(|stamp| stamp.format("%H:%M").to_string() == time)
-                })
+            if self
+                .minute_open(&entry.code, &entry.step_date, time)?
+                .is_none()
             {
                 return Err("分钟光标不存在".into());
             }
@@ -1053,25 +1098,29 @@ impl Engine {
         Ok(())
     }
 
-    pub fn outcome(&mut self, entry: &JournalInput) -> Result<Outcome> {
-        let current = self.daily_record(&entry.code, &entry.step_date)?;
+    fn next_record(&mut self, code: &str, date: &str) -> Result<Option<DailyRecord>> {
         let following = self
             .sentiments
             .range((
-                std::ops::Bound::Excluded(entry.step_date.clone()),
+                std::ops::Bound::Excluded(date.to_owned()),
                 std::ops::Bound::Unbounded,
             ))
             .next()
             .map(|(date, _)| date.clone());
         let Some(following) = following else {
-            return Ok(Outcome::unavailable());
+            return Ok(None);
         };
-        let next = match self.daily_record(&entry.code, &following) {
-            Ok(next) => next,
-            Err(error) if error == "股票或交易日不存在" => {
-                return Ok(Outcome::unavailable());
-            }
-            Err(error) => return Err(error),
+        match self.daily_record(code, &following) {
+            Ok(record) => Ok(Some(record)),
+            Err(error) if error == "股票或交易日不存在" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn outcome(&mut self, entry: &JournalInput) -> Result<Outcome> {
+        let current = self.daily_record(&entry.code, &entry.step_date)?;
+        let Some(next) = self.next_record(&entry.code, &entry.step_date)? else {
+            return Ok(Outcome::unavailable());
         };
         let mut price = current.bar.close;
         let mut execution_time = None;
@@ -1088,43 +1137,74 @@ impl Engine {
                     .format("%H:%M")
                     .to_string()
             };
-            let minutes = self.minute_day(&entry.code, &entry.step_date)?;
-            let execution = minutes.iter().find(|bar| {
-                local(bar.t).is_ok_and(|time| time.format("%H:%M").to_string().as_str() > step)
-            });
-            let Some(execution) = execution else {
+            let Some(open) = self.minute_open(&entry.code, &entry.step_date, &expected)? else {
                 return Ok(Outcome::unavailable());
             };
-            let actual = local(execution.t)?.format("%H:%M").to_string();
-            if actual != expected {
-                return Ok(Outcome::unavailable());
-            }
-            price = execution.open;
-            execution_time = Some(actual);
+            price = open;
+            execution_time = Some(expected);
         }
         if !price.is_finite() || price <= 0. {
             return Ok(Outcome::unavailable());
         }
-        let open_ret = ((next.bar.open / price - 1.) * 1e12).round() / 1e10;
-        let close_ret = ((next.bar.close / price - 1.) * 1e12).round() / 1e10;
-        let comparison = if entry.mode == "minute" {
-            open_ret
-        } else {
-            close_ret
-        };
-        if !comparison.is_finite() {
-            return Ok(Outcome::unavailable());
-        }
         let bullish = matches!(entry.action.as_str(), "buy" | "hold");
-        Ok(Outcome {
+        let check_fill = bullish && matches!(entry.mode.as_str(), "daily" | "minute");
+        let mut outcome = Outcome {
             available: true,
-            next_date: Some(following),
-            entry_price: Some(price),
+            fillable: check_fill.then_some(true),
+            limit_unknown: check_fill && current.info.limit_up.is_none(),
+            entry_rule: Some(if entry.mode == "minute" {
+                "next_minute_open"
+            } else {
+                "close"
+            }),
+            next_date: Some(next.info.date.clone()),
             execution_time,
             next_open: Some(next.bar.open),
             next_close: Some(next.bar.close),
-            next_open_ret: Some(open_ret),
-            next_close_ret: Some(close_ret),
+            ..Outcome::unavailable()
+        };
+        if check_fill && at_limit(price, current.info.limit_up) {
+            if entry.mode == "daily" {
+                let Some(exit) = self.next_record(&entry.code, &next.info.date)? else {
+                    return Ok(Outcome::unavailable());
+                };
+                if ![next.bar.open, exit.bar.open]
+                    .into_iter()
+                    .all(|value| value.is_finite() && value > 0.)
+                {
+                    return Ok(Outcome::unavailable());
+                }
+                outcome.limit_unknown = next.info.limit_up.is_none();
+                if !at_limit(next.bar.open, next.info.limit_up) {
+                    price = next.bar.open;
+                    outcome.entry_rule = Some("deferred_open");
+                    outcome.entry_date = Some(next.info.date);
+                    outcome.exit_date = Some(exit.info.date);
+                    outcome.exit_price = Some(exit.bar.open);
+                } else {
+                    outcome.fillable = Some(false);
+                }
+            } else {
+                outcome.fillable = Some(false);
+            }
+        }
+        outcome.next_open_ret = Some(return_pct(next.bar.open, price));
+        outcome.next_close_ret = Some(return_pct(next.bar.close, price));
+        if outcome.fillable == Some(false) {
+            outcome.entry_rule = Some("unfilled");
+            return Ok(outcome);
+        }
+        let exit = outcome.exit_price.unwrap_or(if entry.mode == "minute" {
+            next.bar.open
+        } else {
+            next.bar.close
+        });
+        let comparison = return_pct(exit, price);
+        if !comparison.is_finite() {
+            return Ok(Outcome::unavailable());
+        }
+        Ok(Outcome {
+            entry_price: Some(price),
             correct: Some(if bullish {
                 comparison > THRESHOLD_PCT
             } else {
@@ -1135,9 +1215,8 @@ impl Engine {
             } else {
                 comparison <= 0.
             }),
-            scoring: "v2",
-            threshold_pct: Some(THRESHOLD_PCT),
             signed_ret: Some(if bullish { comparison } else { -comparison }),
+            ..outcome
         })
     }
 

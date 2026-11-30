@@ -312,7 +312,7 @@ test('mock 与真实契约一致：15:00 边界、题目字段、标记、统计
   assert.ok([...storage.values()].every((value) => !value.includes('synthetic-mock-only')));
 });
 
-test('v0.5 mock 契约：pool_baseline、分时去泄漏与 startTime、0.5% 门槛、区间/基准/结论与 assessment', async () => {
+test('v0.6 mock 契约：题池基线、可买性、评分门槛及统计分母', async () => {
   const storage = new Map();
   globalThis.window = {
     location: { search: '' },
@@ -379,13 +379,14 @@ test('v0.5 mock 契约：pool_baseline、分时去泄漏与 startTime、0.5% 门
   assert.ok(allVerdicts.has('worse'));
   assert.ok(allVerdicts.has('insufficient'));
 
-  // 4) Non-news outcome exposes thresholdPct=0.5, signedRet, legacyCorrect & scoring='v2'
+  // 4) Non-news judgments are recomputed with the current fill rule.
   const allEntries = await backend.journalList(500);
-  const dailySample = allEntries.find((e) => e.mode === 'daily' && e.outcome?.available);
+  const dailySample = allEntries.find((e) => e.mode === 'daily' && e.outcome?.entryRule === 'close');
   assert.ok(dailySample);
   const out = await backend.journalOutcome(dailySample.id);
   assert.equal(out.thresholdPct, 0.5);
-  assert.equal(out.scoring, 'v2');
+  assert.equal(out.scoring, 'v3');
+  assert.equal(st.total.unfilled, allEntries.filter((entry) => entry.outcome?.fillable === false).length);
   assert.equal(typeof out.signedRet, 'number');
   assert.equal(typeof out.legacyCorrect, 'boolean');
   const bullish = dailySample.action === 'buy' || dailySample.action === 'hold';
@@ -417,4 +418,19 @@ test('v0.5 mock 契约：pool_baseline、分时去泄漏与 startTime、0.5% 门
 
   assert.equal(st.byMode.news.baseline, null);
   assert.equal(st.total.baseline, null);
+
+  const [start, end] = (await backend.getMeta()).minuteRange;
+  const sealed = await backend.randomQuiz({ mode: 'daily', pool: 'limitup', start, end });
+  const { id } = await backend.journalAdd({ mode: 'minute', action: 'buy', code: sealed.code, date: sealed.date,
+    stepDate: sealed.date, stepTime: '14:59', confidence: 5, note: '' });
+  const blocked = await backend.journalOutcome(id);
+  assert.equal(blocked.available, true);
+  assert.equal(blocked.fillable, false);
+  assert.equal(blocked.entryRule, 'unfilled');
+  assert.deepEqual([blocked.correct, blocked.signedRet, blocked.legacyCorrect], [null, null, null]);
+  assert.equal(typeof blocked.nextOpenRet, 'number');
+  const after = await backend.journalStats({ mode: 'minute' });
+  assert.equal(after.total.unfilled, minuteSt.total.unfilled + 1);
+  assert.equal(after.total.evaluated, minuteSt.total.evaluated);
+  assert.equal(after.total.avgBullRet, minuteSt.total.avgBullRet);
 });

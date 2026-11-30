@@ -405,9 +405,9 @@ export function BlindRevealModal({
 
   let stratEq = 1;
   let holdEq = 1;
-  for (const r of blind.records) {
-    const ret = blind.mode === 'minute' ? r.nextOpenRet ?? r.nextCloseRet : r.nextCloseRet;
-    if (ret !== null) {
+  for (const r of judged) {
+    const ret = r.entryRule === 'deferred_open' ? r.signedRet : blind.mode === 'minute' ? r.nextOpenRet : r.nextCloseRet;
+    if (ret != null) {
       const f = 1 + ret / 100;
       holdEq *= f;
       if (r.action === 'buy' || r.action === 'hold') {
@@ -514,6 +514,7 @@ export function BlindRevealModal({
               </div>
               <div class="sub num">
                 正确 {correctCnt} / 已评 {judged.length} 次
+                {' · '}未成交 {blind.records.filter((record) => record.fillable === false).length} 笔
               </div>
             </div>
 
@@ -547,7 +548,7 @@ export function BlindRevealModal({
               ；看空/观望在 ≤ +{blind.records.find((r) => typeof r.thresholdPct === 'number')?.thresholdPct ?? DEFAULT_THRESHOLD_PCT}% 时算对（
               {blind.mode === 'minute'
                 ? '分时按次日开盘相对下分钟开盘收益比较'
-                : '日线按次日收盘相对当日收盘收益比较'}
+                : '日线通常比较当日与次日收盘；看多遇收盘封板则顺延，次日开盘仍封板不计分'}
               ）。
             </span>
           </div>
@@ -591,7 +592,7 @@ export function BlindRevealModal({
                           const diffNote = formatScoringDiffNote(r);
                           return (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-                              {r.correct === true ? (
+                              {r.fillable === false ? <span class="text-muted">未成交（涨停买不到），涨跌仅为纸面值</span> : r.correct === true ? (
                                 <span class="badge badge-up">
                                   <Check size={10} strokeWidth={2.4} />
                                   正确
@@ -612,6 +613,7 @@ export function BlindRevealModal({
                                   {diffNote}
                                 </span>
                               )}
+                              {r.entryRule === 'deferred_open' && <span>顺延至次日开盘买入、T+2 开盘卖出：{formatPct(r.signedRet)}</span>}
                             </div>
                           );
                         })()}

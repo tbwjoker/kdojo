@@ -178,7 +178,7 @@ fn threshold_boundaries_recompute_historical_judgments() {
                     "{mode}/{action}/{price}"
                 );
                 assert_eq!(result.threshold_pct, Some(0.5));
-                assert_eq!(result.scoring, "v2");
+                assert_eq!(result.scoring, "v3");
                 assert_eq!(result.legacy_correct, Some(bullish));
                 let comparison = if expected { 0.51 } else { 0.5 };
                 assert_eq!(
@@ -522,6 +522,193 @@ fn assessment_separates_all_special_legacy_and_free_and_filters() {
     assert_eq!(filtered.assessment.special.count, 1);
 }
 
+fn fillability_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let store = fixture.directory.path();
+    rewrite(
+        &store.join("daily/2024.parquet"),
+        "UPDATE original SET open=10.5,close=11 WHERE date='2024-01-02';
+        UPDATE original SET open=11.55,close=9 WHERE date='2024-01-03';",
+    );
+    rewrite(&store.join("daily_flags/2024.parquet"), "UPDATE original SET first_board=(code='600519.SH' AND date IN ('2024-01-01','2024-01-02')),
+        limit_up=CASE date WHEN '2024-01-01' THEN 10.004 WHEN '2024-01-03' THEN 11.55 WHEN '2024-01-04' THEN 'NaN'::DOUBLE ELSE 11 END;
+        DELETE FROM original WHERE date='2024-01-05';");
+    rewrite(
+        &store.join("minute/2024-01/600519.SH.parquet"),
+        "UPDATE original SET open_cents=1100,amount=NULL WHERE datetime='2024-01-02 13:01'",
+    );
+    fixture
+}
+
+#[test]
+fn unfilled_has_paper_prices_but_no_score_or_return() {
+    let fixture = fillability_fixture();
+    let app = tempfile::tempdir().unwrap();
+    let mut backend = fixture.backend(app.path());
+    let mut score = |mode, action, date, time| {
+        let id = backend
+            .journal_add(input(mode, action, time, "600519.SH", date))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        backend.journal_outcome(id).unwrap()
+    };
+    let deferred = score("daily", "hold", "2024-01-01", None);
+    assert_eq!(
+        (deferred.entry_rule, deferred.fillable),
+        (Some("deferred_open"), Some(true))
+    );
+    assert_eq!(
+        (
+            deferred.entry_date.as_deref(),
+            deferred.exit_date.as_deref()
+        ),
+        (Some("2024-01-02"), Some("2024-01-03"))
+    );
+    assert_eq!(
+        (
+            deferred.entry_price,
+            deferred.exit_price,
+            deferred.signed_ret
+        ),
+        (Some(10.5), Some(11.55), Some(10.))
+    );
+    let blocked = score("daily", "buy", "2024-01-02", None);
+    let minute = score("minute", "hold", "2024-01-02", Some("11:30"));
+    assert_eq!(minute.execution_time.as_deref(), Some("13:01"));
+    for outcome in [blocked, minute] {
+        assert!(outcome.available);
+        assert_eq!(
+            (outcome.entry_rule, outcome.fillable),
+            (Some("unfilled"), Some(false))
+        );
+        assert_eq!(
+            (
+                outcome.correct,
+                outcome.legacy_correct,
+                outcome.signed_ret,
+                outcome.entry_price
+            ),
+            (None, None, None, None)
+        );
+        assert_eq!(
+            (outcome.next_open, outcome.next_close),
+            (Some(11.55), Some(9.))
+        );
+        assert_eq!(outcome.next_open_ret, Some(5.));
+    }
+    let normal = score("daily", "buy", "2024-01-03", None);
+    assert_eq!(
+        (normal.entry_rule, normal.entry_price, normal.fillable),
+        (Some("close"), Some(9.), Some(true))
+    );
+    assert!(!normal.limit_unknown);
+    let stats = backend.journal_stats(None, None, None).unwrap();
+    assert_eq!(
+        (
+            stats.total.count,
+            stats.total.evaluated,
+            stats.total.correct,
+            stats.total.unfilled
+        ),
+        (4, 2, 2, 2)
+    );
+    assert_eq!(stats.total.accuracy, Some(1.));
+    assert_eq!(
+        stats.total.avg_bull_ret,
+        Some((10. + normal.signed_ret.unwrap()) / 2. - 0.2)
+    );
+    assert_eq!(stats.calibration[3].counts.unfilled, 2);
+    assert_eq!(stats.by_scoring["v3"].evaluated, 2);
+    assert!(backend.mistakes_list(None).unwrap().is_empty());
+}
+
+#[test]
+fn missing_limits_allow_entry_but_missing_calendar_exit_is_unavailable() {
+    let fixture = fillability_fixture();
+    let mut engine = fixture.engine();
+    for date in ["2024-01-04", "2024-01-05"] {
+        let outcome = engine
+            .outcome(&input("daily", "buy", None, "600519.SH", date))
+            .unwrap();
+        assert!(outcome.limit_unknown);
+        assert_eq!(
+            (outcome.fillable, outcome.entry_rule),
+            (Some(true), Some("close"))
+        );
+    }
+    let bearish = engine
+        .outcome(&input("daily", "watch", None, "600519.SH", "2024-01-02"))
+        .unwrap();
+    assert_eq!(
+        (bearish.entry_rule, bearish.correct),
+        (Some("close"), Some(true))
+    );
+    let no_exit = engine
+        .outcome(&input("daily", "buy", None, "000001.SZ", "2024-01-01"))
+        .unwrap();
+    assert!(!no_exit.available);
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "UPDATE original SET limit_up=NULL WHERE date='2024-01-02'",
+    );
+    let unknown_deferred = fixture
+        .engine()
+        .outcome(&input("daily", "buy", None, "600519.SH", "2024-01-01"))
+        .unwrap();
+    assert!(unknown_deferred.limit_unknown);
+    assert_eq!(unknown_deferred.entry_rule, Some("deferred_open"));
+}
+
+#[test]
+fn market_baselines_exclude_sealed_entries_and_score_deferred_exits() {
+    let fixture = fillability_fixture();
+    let mut engine = fixture.engine();
+    let daily = engine.pool_baseline("daily", "first_board").unwrap();
+    assert_eq!(
+        (daily.samples, daily.up_rate, daily.baseline),
+        (1, Some(1.), Some(1.))
+    );
+    let minute = engine.pool_baseline("minute", "all").unwrap();
+    assert_eq!(
+        (minute.samples, minute.up_rate, minute.baseline),
+        (1, Some(1.), Some(1.))
+    );
+    rewrite(
+        &fixture.directory.path().join("daily/2024.parquet"),
+        "UPDATE original SET open=10.5 WHERE date='2024-01-03'",
+    );
+    rewrite(
+        &fixture.directory.path().join("daily_flags/2024.parquet"),
+        "UPDATE original SET limit_up=10.5 WHERE date='2024-01-03'",
+    );
+    let no_gain = fixture
+        .engine()
+        .pool_baseline("daily", "first_board")
+        .unwrap();
+    assert_eq!((no_gain.samples, no_gain.up_rate), (1, Some(0.)));
+}
+
+#[test]
+fn minute_baseline_uses_previous_and_next_calendar_dates_across_years() {
+    let fixture = Fixture::new();
+    let root = fixture.directory.path();
+    rewrite(
+        &root.join("minute_index.parquet"),
+        "UPDATE original SET month='2023-12',first=DATE '2023-12-29',last=DATE '2023-12-29'",
+    );
+    rewrite(
+        &root.join("daily_flags/2023.parquet"),
+        "UPDATE original SET is_limit_up=true WHERE date='2023-12-28'",
+    );
+    rewrite(
+        &root.join("daily/2024.parquet"),
+        "UPDATE original SET open=10.1 WHERE date='2024-01-01'",
+    );
+    let baseline = fixture.engine().pool_baseline("minute", "relay").unwrap();
+    assert_eq!((baseline.samples, baseline.up_rate), (1, Some(1.)));
+}
+
 #[test]
 fn pool_baselines_use_evaluable_market_days_and_cache_per_mode_pool() {
     let fixture = Fixture::new();
@@ -549,7 +736,7 @@ fn pool_baselines_use_evaluable_market_days_and_cache_per_mode_pool() {
     );
     rewrite(
         &fixture.directory.path().join("daily_flags/2024.parquet"),
-        "INSERT INTO original SELECT * FROM original WHERE date='2024-01-02'",
+        "UPDATE original SET limit_up=13; INSERT INTO original SELECT * FROM original WHERE date='2024-01-02'",
     );
     let mut engine = fixture.engine();
     for (mode, pool, samples, rate) in [

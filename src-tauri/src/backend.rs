@@ -174,6 +174,7 @@ impl Backend {
                 next_date: Some(stored.entry.step_date.clone()),
                 next_close_ret: Some(news.actual_pct),
                 correct: Some(news.direction_correct),
+                scoring: "v2",
                 legacy_correct: Some(news.direction_correct),
                 threshold_pct: None,
                 ..Outcome::unavailable()
@@ -228,6 +229,11 @@ impl Backend {
             let outcome = self.stored_outcome(stored)?;
             let action = stored.entry.action.as_str();
             let mode = stored.entry.mode.as_str();
+            stats
+                .by_scoring
+                .entry(outcome.scoring.into())
+                .or_default()
+                .add(&outcome, action, mode);
             let legacy =
                 mode == "minute" && stored.entry.pool.as_deref().is_some_and(legacy_minute_pool);
             if matches!(mode, "daily" | "minute") && !legacy {

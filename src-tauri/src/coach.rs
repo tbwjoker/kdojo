@@ -151,7 +151,10 @@ fn write_group(prompt: &mut String, label: &str, counts: &Counts) {
 }
 
 fn write_stats(prompt: &mut String, stats: &Stats) {
-    let _ = writeln!(prompt, "\n## 本次所选日志的统计（统一使用 v2 评分）");
+    let _ = writeln!(
+        prompt,
+        "\n## 本次所选日志的统计（交易判断按 v3 重算，未成交不计分）"
+    );
     write_group(prompt, "总计", &stats.total);
     write_group(prompt, "综合评估", &stats.assessment.comprehensive);
     write_group(prompt, "专项训练", &stats.assessment.special);
@@ -350,8 +353,13 @@ impl Backend {
                 );
             }
             let outcome = &entry.outcome;
-            if outcome.available {
+            if outcome.fillable == Some(false) {
+                let _ = writeln!(prompt, "- 实际结果：未成交（涨停买不到），不计对错和收益");
+            } else if outcome.available {
                 let (basis, comparison) = match input.mode.as_str() {
+                    _ if outcome.entry_rule == Some("deferred_open") => {
+                        ("顺延至次日开盘买入、T+2 开盘卖出", outcome.signed_ret)
+                    }
                     "minute" => ("次日开盘比较收益", outcome.next_open_ret),
                     "news" => ("当日涨跌幅", outcome.next_close_ret),
                     _ => ("次日收盘比较收益", outcome.next_close_ret),
@@ -370,7 +378,8 @@ impl Backend {
                 if let Some(threshold) = outcome.threshold_pct {
                     let _ = writeln!(
                         prompt,
-                        "- 评分口径：v2，看多需比较收益 > {threshold}% 才正确"
+                        "- 评分口径：{}，看多需比较收益 > {threshold}% 才正确",
+                        outcome.scoring
                     );
                 }
             } else {
